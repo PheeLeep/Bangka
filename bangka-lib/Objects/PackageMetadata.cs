@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Xml.Serialization;
 
 namespace bangka_lib.Objects;
@@ -63,5 +64,23 @@ public class PackageMetadata
         var serializer = new XmlSerializer(typeof(PackageMetadata));
         using var writer = new StreamWriter(xmlPath);
         serializer.Serialize(writer, this);
+    }
+
+    /// <summary>
+    /// Validates every field that gets interpolated into a remote shell command or
+    /// the systemd unit file. Metadata comes from an untrusted .bangka archive, so
+    /// this is the trust boundary — call it immediately after Deserialize and abort
+    /// the deploy on any returned error. Returns an empty sequence when safe.
+    /// </summary>
+    public IEnumerable<string> Validate()
+    {
+        if (!ShellUtil.IsValidServiceName(Name))
+            yield return $"Invalid package name '{Name}'. Allowed: letters, digits, and _ . @ - (must start alphanumeric).";
+        if (!ShellUtil.IsValidVersion(Version))
+            yield return $"Invalid version '{Version}'. Allowed: letters, digits, and . _ + - (must start alphanumeric).";
+        if (!ShellUtil.IsValidFileName(EntryDll))
+            yield return $"Invalid entry DLL '{EntryDll}'. Must be a bare filename with no path separators.";
+        if (!ShellUtil.IsSafeDataPath(DataPath))
+            yield return $"Unsafe data path '{DataPath}'. Absolute paths must sit under /home,/srv,/opt,/var,/data,/mnt,/media with a sub-directory; no '..'.";
     }
 }

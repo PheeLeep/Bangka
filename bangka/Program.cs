@@ -110,7 +110,7 @@ public class Program
         TrustCommand.Load(ArgSharpClass.AddArgumentAction(["trust"], null,
             "Manage server-side signature enforcement"));
         ServerCommand.Load(ArgSharpClass.AddArgumentAction(["server"], null,
-            "Provision and manage a remote host (create deploy user, sudoers, keys)"));
+            "Provision a remote host for your SSH user (bangka-helper, sudoers, /srv/bangka)"));
 
         if (!ArgSharpClass.Parse(args))
         {

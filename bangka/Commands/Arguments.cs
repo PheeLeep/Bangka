@@ -13,7 +13,7 @@ public class Arguments
         arg.AddArgument(["--port"], helpMsg: "The port the service listens on (default: 5000)", defaultValue: 5000);
         arg.AddArgument<string>(["--env"], helpMsg: "The ASPNETCORE_ENVIRONMENT value to set on the service (default: Production)");
         arg.AddArgument<string>(["--author"], helpMsg: "The author of the service (optional)");
-        arg.AddArgument<string>(["--user"], helpMsg: "The user to run the service as (optional)");
+        arg.AddArgument<string>(["--user"], helpMsg: "(Deprecated/ignored) services now run under a systemd DynamicUser; value is recorded in metadata only");
         arg.AddArgument<string>(["--description"], helpMsg: "A description of the service (optional)");
         arg.AddArgument<string>(["--cf-tunnel-id"], helpMsg: "Cloudflare Tunnel ID for Cloudflare integration (optional, but requires all CF flags if used)");
         arg.AddArgument<string>(["--cf-tunnel-name"], helpMsg: "Cloudflare Tunnel Name for Cloudflare integration (optional, but requires all CF flags if used)");
@@ -25,7 +25,7 @@ public class Arguments
         arg.AddArgument<bool>(["--sign"], helpMsg: "Whether to sign the package (default: false)");
         arg.AddArgument<string>(["--signing-key"], helpMsg: "Path to the signing key (required if --sign is true)");
         arg.AddArgument<string>(["--out"], helpMsg: "The output directory for the generated package (default: current directory)");
-        arg.AddArgument<string>(["--data-path"], helpMsg: "Persistent data directory for the service (relative to install base or absolute). Injected as DATA_PATH env var at deploy time.");
+        arg.AddArgument<string>(["--data-path"], helpMsg: "Relative sub-path for persistent data under the systemd-managed StateDirectory (/var/lib/bangka/<name>). Exposed as DATA_PATH at deploy time. Absolute paths are not honoured under DynamicUser.");
     }
 
     /// <summary>Declares the SSH connection flags shared by all remote control
@@ -35,10 +35,11 @@ public class Arguments
     {
         arg.AddArgument<string>(["--ssh-host"], helpMsg: "The hostname or IP address of the target server");
         arg.AddArgument(["--ssh-port"], helpMsg: "The SSH port of the target server (default: 22)", defaultValue: 22);
-        arg.AddArgument<string>(["--ssh-key"], helpMsg: "Path to the SSH private key (default: ~/.ssh/bangka-deploy)");
-        arg.AddArgument<string>(["--ssh-user"], helpMsg: "SSH user to connect as (default: bangka-deploy)");
+        arg.AddArgument<string>(["--ssh-key"], helpMsg: "Path to the SSH private key (default: ~/.ssh/id_ed25519, id_ecdsa or id_rsa)");
+        arg.AddArgument<string>(["--ssh-user"], helpMsg: "SSH user to connect as (default: your local username)");
         arg.AddArgument<string>(["--profile"], helpMsg: "Load host/port/key/user from a saved profile (optional)");
         arg.AddArgument<bool>(["--force"], helpMsg: "Skip the host-fingerprint trust prompt (default: false)");
+        arg.AddArgument<bool>(["--yes", "-y"], helpMsg: "Auto-confirm prompts (for non-interactive/scripted use)");
     }
 
     public static void LoadDeployArgs(ArgInvoke arg)
@@ -46,14 +47,15 @@ public class Arguments
         arg.AddArgument<string>(["--package"], helpMsg: "The path to the package file to deploy (e.g. MyApp-1.0.0.bangka)");
         arg.AddArgument<string>(["--ssh-host"], helpMsg: "The hostname or IP address of the target server");
         arg.AddArgument(["--ssh-port"], helpMsg: "The SSH port of the target server (default: 22)", defaultValue: 22);
-        arg.AddArgument<string>(["--ssh-key"], helpMsg: "Path to the SSH private key (default: ~/.ssh/bangka-deploy)");
-        arg.AddArgument<string>(["--ssh-user"], helpMsg: "SSH user to connect as (default: bangka-deploy)");
+        arg.AddArgument<string>(["--ssh-key"], helpMsg: "Path to the SSH private key (default: ~/.ssh/id_ed25519, id_ecdsa or id_rsa)");
+        arg.AddArgument<string>(["--ssh-user"], helpMsg: "SSH user to connect as (default: your local username)");
         arg.AddArgument<string>(["--profile"], helpMsg: "The name of a profile to load default values from (optional)");
         arg.AddArgument<bool>(["--force"], helpMsg: "Whether to skip the trust prompt and force deployment (default: false)");
         arg.AddArgument<int>(["--err-lines"], helpMsg: "The number of journal lines to show on deployment failure (default: 30)");
         arg.AddArgument<string>(["--pub-key"], helpMsg: "The path to a public key to use for signature verification (optional, overrides default public key)");
         arg.AddArgument<bool>(["--no-verify"], helpMsg: "Whether to skip signature verification (not recommended)");
         arg.AddArgument(["--max-snapshots"], helpMsg: $"Max rollback snapshots to retain per service (default: {bangka_lib.Constants.DefaultMaxSnapshots})", defaultValue: bangka_lib.Constants.DefaultMaxSnapshots);
+        arg.AddArgument<bool>(["--yes", "-y"], helpMsg: "Auto-confirm prompts (for non-interactive/scripted use)");
     }
     // ── Build Arguments ──────────────────────────────────────────────────────────
 

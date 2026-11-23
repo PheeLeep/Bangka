@@ -34,6 +34,7 @@ public static class RollbackCommand
         var serviceName = snArg.TypedValue;
         try { ShellUtil.ValidateServiceName(serviceName); }
         catch (ArgumentException ex) { AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]"); return 1; }
+        ConsolePrompt.UseYesFlag(invoke);
 
         RemoteTarget target;
         try { target = RemoteTarget.Resolve(invoke); }
@@ -81,6 +82,13 @@ public static class RollbackCommand
             }
             chosen = requested;
         }
+        else if (Console.IsInputRedirected)
+        {
+            AnsiConsole.MarkupLine("[red]No interactive terminal to pick a snapshot.[/] Pass [white]--snapshot <yyyyMMdd-HHmmss>[/].");
+            AnsiConsole.MarkupLine("[grey]Available snapshots:[/]");
+            foreach (var s in snapshots) AnsiConsole.MarkupLine($"[white]{Markup.Escape(s)}[/]");
+            return 1;
+        }
         else
         {
             AnsiConsole.MarkupLine($"[bold]Available snapshots for [green]{Markup.Escape(serviceName)}[/]:[/]\n");
@@ -112,7 +120,7 @@ public static class RollbackCommand
 
         AnsiConsole.MarkupLine($"\n[yellow]This will stop [white]{Markup.Escape(serviceName)}[/], replace the current install[/]");
         AnsiConsole.MarkupLine($"[yellow]with snapshot [white]{Markup.Escape(chosen)}[/], and restart the service.[/]\n");
-        if (!AnsiConsole.Confirm("[yellow]Proceed with rollback?[/]", defaultValue: false))
+        if (!ConsolePrompt.Confirm("[yellow]Proceed with rollback?[/]", defaultValue: false))
         {
             AnsiConsole.MarkupLine("[grey]Rollback cancelled.[/]");
             return 0;
@@ -124,25 +132,24 @@ public static class RollbackCommand
         try
         {
             AnsiConsole.MarkupLine("[grey]Stopping service...[/]");
-            session.RunPrivileged($"systemctl stop {q}");
+            session.Helper("svc", "stop", serviceName);
 
             AnsiConsole.MarkupLine("[grey]Replacing install directory...[/]");
-            session.RunPrivileged($"rm -rf {ShellUtil.Quote(prevPath)}");
-            session.RunPrivilegedOrThrow($"mv {ShellUtil.Quote(installPath)} {ShellUtil.Quote(prevPath)}");
-            var (cpCode, _, cpErr) = session.RunPrivileged(
+            session.Run($"rm -rf {ShellUtil.Quote(prevPath)}");
+            session.RunOrThrow($"mv {ShellUtil.Quote(installPath)} {ShellUtil.Quote(prevPath)}");
+            var (cpCode, _, cpErr) = session.Run(
                 $"cp -a {ShellUtil.Quote(chosenPath)} {ShellUtil.Quote(installPath)}");
             if (cpCode != 0)
             {
                 // Restore the previous install and abort.
-                session.RunPrivileged($"rm -rf {ShellUtil.Quote(installPath)}");
-                session.RunPrivileged($"mv {ShellUtil.Quote(prevPath)} {ShellUtil.Quote(installPath)}");
+                session.Run($"rm -rf {ShellUtil.Quote(installPath)}");
+                session.Run($"mv {ShellUtil.Quote(prevPath)} {ShellUtil.Quote(installPath)}");
                 throw new InvalidOperationException($"Snapshot copy failed: {cpErr}");
             }
             restored = true;
 
             AnsiConsole.MarkupLine("[grey]Reloading systemd and starting service...[/]");
-            session.RunPrivileged("systemctl daemon-reload");
-            session.RunPrivileged($"systemctl start {q}");
+            session.HelperOrThrow("svc", "start", serviceName);
         }
         catch (Exception ex)
         {
@@ -157,7 +164,7 @@ public static class RollbackCommand
 
         // Clean up the previous copy now that the new one is in place.
         if (restored)
-            session.RunPrivileged($"rm -rf {ShellUtil.Quote(prevPath)}");
+            session.Run($"rm -rf {ShellUtil.Quote(prevPath)}");
 
         // ── Verify service is back up (poll, like deploy does) ────────────────
         bool healthy = false;

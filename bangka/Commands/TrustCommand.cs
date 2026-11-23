@@ -87,6 +87,7 @@ public static class TrustCommand
         RemoteTarget target;
         try { target = RemoteTarget.Resolve(invoke); }
         catch (Exception ex) { AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]"); return 1; }
+        ConsolePrompt.UseYesFlag(invoke);
 
         // Ensure a local signing keypair exists (generate on first use, or on rotate).
         try
@@ -94,7 +95,7 @@ public static class TrustCommand
             if (force || !File.Exists(PackageSigner.PrivateKeyPath))
             {
                 if (force && File.Exists(PackageSigner.PrivateKeyPath) &&
-                    !AnsiConsole.Confirm("[yellow]Rotating invalidates all packages signed with the current key. Continue?[/]", defaultValue: false))
+                    !ConsolePrompt.Confirm("[yellow]Rotating invalidates all packages signed with the current key. Continue?[/]", defaultValue: false))
                 {
                     AnsiConsole.MarkupLine("[grey]Cancelled.[/]");
                     return 0;
@@ -111,14 +112,11 @@ public static class TrustCommand
         using var session = target.Connect();
         try
         {
-            session.RunPrivilegedOrThrow($"mkdir -p {RemoteDir}");
-            session.UploadText(pubPem + "\n", "/tmp/bangka-trusted.pub");
-            session.RunPrivilegedOrThrow("mv /tmp/bangka-trusted.pub " + RemotePub);
-            session.RunPrivileged($"chmod 644 {RemotePub}");
-            session.UploadText(fingerprint + "\n", "/tmp/bangka-trusted.fp");
-            session.RunPrivilegedOrThrow("mv /tmp/bangka-trusted.fp " + RemoteFp);
-            // Remove any legacy server-side private key from the old bangkactl design.
-            session.RunPrivileged($"rm -f {RemoteLegacyKey}");
+            // The helper validates the PEM/fingerprint and installs them root-owned;
+            // it also deletes any legacy server-side private key.
+            session.Stage(pubPem + "\n", "trusted.pub");
+            session.Stage(fingerprint + "\n", "trusted.fingerprint");
+            session.HelperOrThrow("trust-set");
         }
         catch (Exception ex) { AnsiConsole.MarkupLine($"[red]Failed to push trust key:[/] {Markup.Escape(ex.Message)}"); return 1; }
 
@@ -135,16 +133,17 @@ public static class TrustCommand
         RemoteTarget target;
         try { target = RemoteTarget.Resolve(invoke); }
         catch (Exception ex) { AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]"); return 1; }
+        ConsolePrompt.UseYesFlag(invoke);
 
         AnsiConsole.MarkupLine($"[yellow]This disables signature enforcement on {Markup.Escape(target.Host)}.[/]");
-        if (!AnsiConsole.Confirm("Continue?", defaultValue: false))
+        if (!ConsolePrompt.Confirm("Continue?", defaultValue: false))
         {
             AnsiConsole.MarkupLine("[grey]Cancelled.[/]");
             return 0;
         }
 
         using var session = target.Connect();
-        session.RunPrivileged($"rm -f {RemotePub} {RemoteFp} {RemoteLegacyKey}");
+        session.HelperOrThrow("trust-clear");
         AnsiConsole.MarkupLine("[green]Trust enforcement removed. Server will now accept unsigned packages.[/]");
         return 0;
     }

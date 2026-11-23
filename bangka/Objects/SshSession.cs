@@ -24,7 +24,7 @@ public sealed class SshSession : IDisposable
     // ── Factory ───────────────────────────────────────────────────────────────
 
     /// <summary>Connect using private-key authentication (the default for deploy and all
-    /// post-bootstrap commands, which authenticate as the bangka-deploy user).</summary>
+    /// post-bootstrap commands, which authenticate as the configured SSH user).</summary>
     public static SshSession Connect(
         string host, int port, string user, string privateKeyPath,
         KnownHostsStore knownHosts, bool force = false)
@@ -89,7 +89,9 @@ public sealed class SshSession : IDisposable
                 AnsiConsole.MarkupLine($"   [grey]Received:[/] [yellow]{capturedFingerprint}[/]");
                 AnsiConsole.MarkupLine("[red]This could indicate a man-in-the-middle attack.[/]");
 
-                if (!force)
+                // A changed fingerprint is never auto-accepted: --force does not apply,
+                // and with no TTY we reject rather than block on input.
+                if (!force && !Console.IsInputRedirected)
                 {
                     var accept = AnsiConsole.Confirm("[yellow]Accept new fingerprint anyway?[/]", defaultValue: false);
                     e.CanTrust = accept;
@@ -107,9 +109,14 @@ public sealed class SshSession : IDisposable
             AnsiConsole.MarkupLine($"\n[yellow]The authenticity of host [white]{host}:{port}[/] cannot be established.[/]");
             AnsiConsole.MarkupLine($"   [grey]Host key fingerprint:[/] [white]{capturedFingerprint}[/]");
 
+            // First-use trust: --force accepts non-interactively; otherwise prompt,
+            // but fail closed (reject) when there is no interactive terminal.
             var trust = force
                 ? true
-                : AnsiConsole.Confirm("[yellow]Do you want to trust this host and continue?[/]", defaultValue: false);
+                : !Console.IsInputRedirected
+                    && AnsiConsole.Confirm("[yellow]Do you want to trust this host and continue?[/]", defaultValue: false);
+            if (!force && Console.IsInputRedirected)
+                AnsiConsole.MarkupLine("[red]No interactive terminal to confirm host trust.[/] Pass [white]--force[/] to accept.");
 
             e.CanTrust = trust;
             if (trust)
@@ -126,19 +133,15 @@ public sealed class SshSession : IDisposable
                 e.CanTrust = true;
                 return;
             }
-            // Fingerprint mismatch — reject (could be MITM on SCP channel)
+            // Fingerprint mismatch between the SSH and SCP channels is a hallmark of
+            // a man-in-the-middle. This is an integrity failure, not a first-use trust
+            // decision, so --force (which only suppresses the interactive trust prompt)
+            // must NOT override it — always reject, and never persist the odd key.
             AnsiConsole.MarkupLine($"\n[bold red]⚠  WARNING: SCP host fingerprint does not match SSH fingerprint![/]");
             AnsiConsole.MarkupLine($"   [grey]SSH expected:[/] [red]{capturedFingerprint}[/]");
             AnsiConsole.MarkupLine($"   [grey]SCP received:[/] [yellow]{scpFingerprint}[/]");
-            if (force)
-            {
-                e.CanTrust = true;
-                knownHosts.Trust(host, port, scpFingerprint);
-            }
-            else
-            {
-                e.CanTrust = false;
-            }
+            AnsiConsole.MarkupLine("[red]Refusing the connection (a mismatch here cannot be forced past).[/]");
+            e.CanTrust = false;
         };
         
         ssh.Connect();
@@ -179,20 +182,44 @@ public sealed class SshSession : IDisposable
     public void SetIsRoot(bool value) => IsRoot = value;
 
     /// <summary>
-    /// Runs a command, prefixing with sudo if the connected user is not root.
-    /// Relies on passwordless sudo being configured (NOPASSWD in sudoers).
+    /// Runs the root-owned bangka-helper (the only thing the deploy user may sudo).
+    /// Every argument is shell-quoted; the helper re-validates them server-side.
     /// </summary>
-    public (int ExitCode, string Stdout, string Stderr) RunPrivileged(string command)
-        => Run(IsRoot ? command : $"sudo {command}");
+    public (int ExitCode, string Stdout, string Stderr) Helper(params string[] args)
+        => Run((IsRoot ? "" : "sudo -n ") + RemoteHelper.Path + " " +
+               string.Join(" ", args.Select(bangka_lib.ShellUtil.Quote)));
 
-    /// <summary>RunPrivileged variant that throws on non-zero exit.</summary>
-    public string RunPrivilegedOrThrow(string command)
+    /// <summary>Helper variant that throws on non-zero exit.</summary>
+    public string HelperOrThrow(params string[] args)
     {
-        var (code, out_, err) = RunPrivileged(command);
+        var (code, out_, err) = Helper(args);
         if (code != 0)
             throw new InvalidOperationException(
-                $"Privileged command failed (exit {code}): {command}\nStderr: {err}");
+                $"bangka-helper {string.Join(' ', args)} failed (exit {code}): {err}");
         return out_;
+    }
+
+    /// <summary>Uploads text into the deploy-owned staging dir for the helper to pick up.</summary>
+    public void Stage(string text, string fileName)
+    {
+        RunOrThrow($"mkdir -p {RemoteHelper.StagingDir} && chmod 700 {RemoteHelper.StagingDir}");
+        UploadText(text, $"{RemoteHelper.StagingDir}/{fileName}");
+    }
+
+    /// <summary>Runs a command feeding <paramref name="stdin"/> on its standard input, so
+    /// secrets (e.g. a sudo password) never appear in the remote process list.</summary>
+    public (int ExitCode, string Stdout, string Stderr) RunWithInput(string command, string stdin)
+    {
+        using var cmd = _ssh.CreateCommand(command);
+        cmd.CommandTimeout = TimeSpan.FromMinutes(5);
+        var ar = cmd.BeginExecute();
+        using (var input = cmd.CreateInputStream())
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(stdin);
+            input.Write(bytes, 0, bytes.Length);
+        }
+        var stdout = cmd.EndExecute(ar);
+        return (cmd.ExitStatus ?? -1, stdout.TrimEnd(), cmd.Error.TrimEnd());
     }
 
     // ── SCP file transfer ─────────────────────────────────────────────────────
@@ -259,26 +286,21 @@ public sealed class SshSession : IDisposable
     // ── Privilege detection ────────────────────────────────────────────────────
 
     /// <summary>Detects whether the connected user is root and sets <see cref="IsRoot"/>.
-    /// When not root, verifies passwordless sudo for systemctl is available.
+    /// When not root, verifies passwordless sudo for the bangka-helper is available.
     /// Returns (isRoot, sudoOk). sudoOk is always true when root.</summary>
     public (bool IsRoot, bool SudoOk) DetectPrivileges()
     {
         var (code, uid, _) = Run("id -u");
         var root = code == 0 && uid.Trim() == "0";
         SetIsRoot(root);
-        if (root) return (true, true);
-        var (sudoCode, _, _) = Run("sudo -n systemctl --version 2>&1");
-        return (false, sudoCode == 0);
+        var (helperCode, _, _) = Helper("version");
+        return (root, helperCode == 0);
     }
 
-    /// <summary>Returns the remote deploy user's services base directory ($HOME/bangkasvcs).</summary>
-    public string ResolveServicesBase()
-    {
-        var (_, home, _) = Run("echo $HOME");
-        home = home.Trim();
-        if (string.IsNullOrWhiteSpace(home)) home = ".";
-        return $"{home}/bangkasvcs";
-    }
+    /// <summary>Returns the Bangka-managed services base directory on the remote
+    /// (<see cref="bangka_lib.Constants.ServicesBase"/>, a system path — not the
+    /// deploy user's home — so services can run under a systemd DynamicUser).</summary>
+    public string ResolveServicesBase() => bangka_lib.Constants.ServicesBase;
 
     // ── Public key retrieval ──────────────────────────────────────────────────
 

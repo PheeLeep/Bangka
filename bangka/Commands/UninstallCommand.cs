@@ -31,6 +31,7 @@ public static class UninstallCommand
         var serviceName = snArg.TypedValue;
         try { ShellUtil.ValidateServiceName(serviceName); }
         catch (ArgumentException ex) { AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]"); return 1; }
+        ConsolePrompt.UseYesFlag(invoke);
 
         RemoteTarget target;
         try { target = RemoteTarget.Resolve(invoke); }
@@ -51,44 +52,49 @@ public static class UninstallCommand
             return 1;
         }
 
-        if (!AnsiConsole.Confirm($"[yellow]Uninstall [white]{Markup.Escape(serviceName)}[/] from {Markup.Escape(target.Host)}?[/]", defaultValue: false))
+        if (!ConsolePrompt.Confirm($"[yellow]Uninstall [white]{Markup.Escape(serviceName)}[/] from {Markup.Escape(target.Host)}?[/]", defaultValue: false))
         {
             AnsiConsole.MarkupLine("[grey]Cancelled.[/]");
             return 0;
         }
         AnsiConsole.WriteLine();
 
-        // Resolve the data directory from the unit's DATA_PATH before we tear it down.
-        string? dataDir = null;
-        if (!keepData)
-        {
-            var (_, envOut, _) = session.Run($"systemctl show {q} --property=Environment --no-pager 2>/dev/null");
-            var m = System.Text.RegularExpressions.Regex.Match(envOut, @"DATA_PATH=([^\s]+)");
-            if (m.Success) dataDir = m.Groups[1].Value;
-        }
-
         var (_, activeOut, _) = session.Run($"systemctl is-active {q} 2>/dev/null");
         if (activeOut.Trim() == "active")
         {
             AnsiConsole.MarkupLine("  [grey]Stopping service...[/]");
-            session.RunPrivileged($"systemctl stop {q}");
+            session.Helper("svc", "stop", serviceName);
         }
 
         AnsiConsole.MarkupLine("  [grey]Disabling service...[/]");
-        session.RunPrivileged($"systemctl disable {q} 2>/dev/null");
+        session.Helper("svc", "disable", serviceName);
+
+        // Remove the DynamicUser StateDirectory while the unit is still loaded (and
+        // now stopped). systemd stores the data at /var/lib/private/bangka/<name>
+        // with a /var/lib/bangka/<name> symlink, so `systemctl clean` is required —
+        // rm on the symlink alone would orphan the private target. A direct rm of
+        // both paths follows as a safety net (and covers non-DynamicUser leftovers).
+        if (!keepData)
+        {
+            AnsiConsole.MarkupLine("  [grey]Removing data directory (systemctl clean)...[/]");
+            session.Helper("clean-state", serviceName);
+        }
+        else
+        {
+            AnsiConsole.MarkupLine("  [grey]Keeping data directory as requested (--keep-data).[/]");
+        }
 
         if (svcCode == 0)
         {
             AnsiConsole.MarkupLine("  [grey]Removing systemd unit file...[/]");
-            session.RunPrivileged($"rm -f {ShellUtil.Quote(serviceFile)}");
-            session.RunPrivileged("systemctl daemon-reload");
-            session.RunPrivileged($"systemctl reset-failed {q} 2>/dev/null || true");
+            var (urc, _, uerr) = session.Helper("unit-remove", serviceName);
+            if (urc != 0) AnsiConsole.MarkupLine($"  [yellow]Unit not removed:[/] {Markup.Escape(uerr)}");
         }
 
         if (instCode == 0)
         {
             AnsiConsole.MarkupLine("  [grey]Removing install directory...[/]");
-            session.RunPrivileged($"rm -rf {ShellUtil.Quote(installPath)}");
+            session.Run($"rm -rf {ShellUtil.Quote(installPath)}");
         }
 
         if (!keepSnapshots)
@@ -97,7 +103,7 @@ public static class UninstallCommand
             if (rbCode == 0)
             {
                 AnsiConsole.MarkupLine("  [grey]Removing rollback snapshots...[/]");
-                session.RunPrivileged($"rm -rf {ShellUtil.Quote(rollbackDir)}");
+                session.Run($"rm -rf {ShellUtil.Quote(rollbackDir)}");
             }
         }
         else
@@ -105,28 +111,27 @@ public static class UninstallCommand
             AnsiConsole.MarkupLine("  [grey]Keeping rollback snapshots as requested.[/]");
         }
 
-        if (!keepData && !string.IsNullOrWhiteSpace(dataDir))
+        // Drop this service's cloudflared route (per-service file and/or the
+        // ingress entry in the main config), using the hostname recorded at deploy.
+        var cfHost = ReadCloudflareHostname(session, basePath, serviceName);
+        var (cfCode, _, _) = session.Run($"test -f /etc/cloudflared/{serviceName}.yml && echo yes");
+        if (cfCode == 0 || cfHost != null)
         {
-            AnsiConsole.MarkupLine($"  [grey]Removing data directory: {Markup.Escape(dataDir)}[/]");
-            session.RunPrivileged($"rm -rf {ShellUtil.Quote(dataDir)}");
-        }
-        else if (keepData)
-        {
-            AnsiConsole.MarkupLine("  [grey]Keeping data directory as requested (--keep-data).[/]");
-        }
-
-        var cloudflaredCfg = $"/etc/cloudflared/{serviceName}.yml";
-        var (cfCode, _, _) = session.RunPrivileged($"test -f {ShellUtil.Quote(cloudflaredCfg)} && echo yes");
-        if (cfCode == 0)
-        {
-            AnsiConsole.MarkupLine("  [grey]Removing Cloudflare per-service config...[/]");
-            session.RunPrivileged($"rm -f {ShellUtil.Quote(cloudflaredCfg)}");
-            session.RunPrivileged("systemctl reload cloudflared 2>/dev/null || true");
+            AnsiConsole.MarkupLine("  [grey]Removing Cloudflare route...[/]");
+            session.Helper("cf-remove", serviceName, cfHost ?? "");
+            session.Run($"rm -f {ShellUtil.Quote($"{basePath}/.cloudflare/{serviceName}.host")}");
         }
 
         AnsiConsole.Write(new Panel(
                 $"[bold green]✓[/] [white]{Markup.Escape(serviceName)}[/] has been uninstalled.")
             .Header("[bold green] Uninstall Complete [/]").BorderColor(Color.Green));
         return 0;
+    }
+
+    private static string? ReadCloudflareHostname(SshSession session, string basePath, string serviceName)
+    {
+        var (code, host, _) = session.Run($"cat {ShellUtil.Quote($"{basePath}/.cloudflare/{serviceName}.host")} 2>/dev/null");
+        host = host.Trim();
+        return code == 0 && System.Text.RegularExpressions.Regex.IsMatch(host, "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$") ? host : null;
     }
 }

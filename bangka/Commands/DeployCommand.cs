@@ -35,6 +35,7 @@ public static class DeployCommand
             AnsiConsole.MarkupLine($"[red]Argument error:[/] {ex.Message}");
             return 1;
         }
+        ConsolePrompt.UseYesFlag(invoke);
 
         // ── Load profile if supplied, CLI flags override profile values ─────
         DeploymentProfile? profile = null;
@@ -178,12 +179,17 @@ public static class DeployCommand
                 Directory.Delete(extractDir, recursive: true);
         }
 
-        // The package name becomes the systemd unit name and is interpolated into
-        // many remote commands — reject anything that isn't a safe unit name.
-        try { ShellUtil.ValidateServiceName(meta.Name); }
-        catch (ArgumentException ex)
+        // Package metadata comes from an untrusted archive and is interpolated into
+        // many remote commands and the systemd unit file — validate every such field
+        // (name, version, entry DLL, data path, service user, description) before use.
+        var metaErrors = meta.Validate().Concat(svcConfig.Validate()).ToList();
+        if (cfConfig != null)
+            metaErrors.AddRange(cfConfig.Validate());
+        if (metaErrors.Count > 0)
         {
-            AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+            AnsiConsole.MarkupLine("[red]Package metadata rejected:[/]");
+            foreach (var e in metaErrors)
+                AnsiConsole.MarkupLine($"[red]•[/] {Markup.Escape(e)}");
             return 1;
         }
 
@@ -209,19 +215,13 @@ public static class DeployCommand
         MakeTitle("Establishing SSH connection");
         tabCount++;
 
-        string sshKey = "";
-        if (!string.IsNullOrWhiteSpace(opts.KeyPath))
-        {
-            sshKey = opts.KeyPath;
-        }
-        else
-        {
-            sshKey = Path.Combine(Constants.SSHStorage, $"{Constants.BangkaDeployUserName}");
-            TabWrite(tabCount, $"[yellow][[!]][/] No SSH key specified with --key. Attempting default path: [bold]{sshKey}[/]");
-        }
+        var sshUser = string.IsNullOrWhiteSpace(opts.SshUser) ? RemoteTarget.DefaultUser : opts.SshUser;
+        var sshKey = !string.IsNullOrWhiteSpace(opts.KeyPath) ? opts.KeyPath : RemoteTarget.DefaultKeyPath;
+        if (string.IsNullOrWhiteSpace(opts.KeyPath))
+            TabWrite(tabCount, $"[grey]No --ssh-key given — using [bold]{Markup.Escape(sshKey)}[/].[/]");
         if (!File.Exists(sshKey))
         {
-            Fail($"SSH key not found.\n\nMake sure you have a private key from the server's deploy-user init command, or specify its path if you have one with --ssh-key.");
+            Fail($"SSH key not found: {sshKey}\nPass --ssh-key (or set 'key' in a profile).");
             return 1;
         }
 
@@ -229,21 +229,12 @@ public static class DeployCommand
         SshSession session;
         try
         {
-            WriteWithIcon(tabCount, IconType.Verbose, $"Authenticating...");
-            session = SshSession.Connect(
-                opts.Host,
-                opts.SshPort,
-                Constants.BangkaDeployUserName,
-                sshKey,
-                knownHosts,
-                opts.Force);
-
+            WriteWithIcon(tabCount, IconType.Verbose, $"Authenticating as {Markup.Escape(sshUser)}...");
+            session = SshSession.Connect(opts.Host, opts.SshPort, sshUser, sshKey, knownHosts, opts.Force);
         }
         catch (Exception ex)
         {
             Fail($"SSH connection failed: {ex.Message}");
-            AnsiConsole.MarkupLine($"Make sure you run [bold]bangkactl deploy-user init[/] on the server " +
-                                    $"if it's not initiated. Or the SSH key is valid.");
             return 1;
         }
 
@@ -251,49 +242,19 @@ public static class DeployCommand
         string dataPath = string.Empty;
         using (session)
         {
-            var pubKey = SshSession.GetPublicKey(sshKey);
-            session.Run("mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys");
-            var (_, authKeys, _) = session.Run("cat ~/.ssh/authorized_keys");
-            if (!authKeys.Contains(pubKey.Split(' ')[1]))
-            {
-                session.Run($"echo '{pubKey}' >> ~/.ssh/authorized_keys");
-                WriteWithIcon(tabCount, IconType.Info, "Public key added to remote authorized_keys.");
-            }
-            else
-            {
-                WriteWithIcon(tabCount, IconType.Info, "Public key already present on remote.");
-            }
-            Pass(tabCount, "SSH key was registered.");
-
-            // Env vars (profile envVars + local .env) are written to a Bangka-managed
-            // env file later in this deploy — see the "environment file" step. Nothing
-            // to push here.
-
             // ── STEP 2 — Privilege check ──────────────────────────────────────
             MakeTitle("\nVerifying remote privileges");
-            var (whoCode, whoOut, _) = session.Run("id -u");
-            var isRoot = whoCode == 0 && whoOut.Trim() == "0";
-            session.SetIsRoot(isRoot);
-
-            if (!isRoot)
+            var (isRoot, helperOk) = session.DetectPrivileges();
+            if (!helperOk)
             {
-                // Non-root — verify passwordless sudo is available for systemctl
-                WriteWithIcon(tabCount, IconType.Info, $"Connected as non-root user '{Constants.BangkaDeployUserName}' — checking sudo...");
-                var (sudoCode, _, sudoErr) = session.Run("sudo -n systemctl --version 2>&1");
-                if (sudoCode != 0)
-                {
-                    Fail($"User '{Constants.BangkaDeployUserName}' is not root and passwordless sudo is not configured.\n" +
-                         $"  Run on the server: bangkactl deploy-user init\n" +
-                         $"  Then deploy with: --key <private-key>");
-                    return 1;
-                }
-                WriteWithIcon(tabCount, IconType.Info, "Passwordless sudo confirmed.");
-                Pass(tabCount, $"User '{Constants.BangkaDeployUserName}' has passwordless sudo — proceeding.");
+                Fail($"bangka-helper is not installed or '{sshUser}' may not run it via sudo.\n" +
+                     $"  Provision the host once: bangka server init --ssh-host {opts.Host} --ssh-user {sshUser}");
+                return 1;
             }
-            else
-            {
-                Pass(tabCount, "Remote is running as root — service management permitted.");
-            }
+            Pass(tabCount, isRoot
+                ? "Connected as root — bangka-helper available."
+                : $"'{Markup.Escape(sshUser)}' can run bangka-helper via sudo — proceeding.");
+            session.RunOrThrow($"mkdir -p {RemoteHelper.StagingDir} && chmod 700 {RemoteHelper.StagingDir}");
 
             // ── STEP 2.5 — Query client trust enforcement ────────────────────
             MakeTitle("\nChecking server trust enforcement");
@@ -444,7 +405,7 @@ public static class DeployCommand
 
 
             MakeTitle("\nTransferring package");
-            var remoteTemp = $"/tmp/{meta.Name}-{meta.Version}-{Guid.NewGuid():N}.aspkg";
+            var remoteTemp = $"{RemoteHelper.StagingDir}/{meta.Name}-{meta.Version}-{Guid.NewGuid():N}.aspkg";
             long fileSize = new FileInfo(opts.PackagePath).Length;
 
             WriteWithIcon(tabCount, IconType.Info, $"Package size: {ConvertBytesToHumanReadable(fileSize)}");
@@ -471,7 +432,7 @@ public static class DeployCommand
 
             // ── STEP 5 — SHA-512 checksum ─────────────────────────────────────
             MakeTitle("\nVerifying SHA-512 checksum");
-            var (_, remoteHash, _) = session.Run($"sha512sum {remoteTemp} | awk '{{print $1}}'");
+            var (_, remoteHash, _) = session.Run($"sha512sum {ShellUtil.Quote(remoteTemp)} | awk '{{print $1}}'");
             remoteHash = remoteHash.Trim();
 
             var localHash = ChecksumHelper.ComputeSha512(opts.PackagePath);
@@ -505,7 +466,7 @@ public static class DeployCommand
                     var sigDoc = System.Text.Json.JsonSerializer.Deserialize<SignatureDocument>(
                         File.ReadAllText(opts.PackagePath + ".sig"))!;
                     var derBytes = Convert.FromBase64String(sigDoc.Signature);
-                    var remoteSig = $"/tmp/bangka-sig-{Guid.NewGuid():N}.der";
+                    var remoteSig = $"{RemoteHelper.StagingDir}/bangka-sig-{Guid.NewGuid():N}.der";
                     session.UploadBytes(derBytes, remoteSig);
 
                     var (vfyCode, vfyOut, _) = session.Run(
@@ -527,24 +488,39 @@ public static class DeployCommand
             // ── STEP 6 — Rollback snapshot + service registration ─────────────
             MakeTitle("\nCreating rollback snapshot and service registration");
 
-            var (_, remoteHome, _) = session.Run("echo $HOME");
-            remoteHome = remoteHome.Trim();
-            if (string.IsNullOrWhiteSpace(remoteHome)) remoteHome = $"/home/{opts.SshUser}";
-
-            var installBase = $"{remoteHome}/bangkasvcs";
+            // Installs live under a system path (not the deploy user's home) so the
+            // service can run as a systemd DynamicUser — see Constants.ServicesBase.
+            var installBase = Constants.ServicesBase;
             var installPath = $"{installBase}/{meta.Name}";
             var serviceFile = $"/etc/systemd/system/{meta.Name}.service";
             var rollbackDir = $"{installBase}/.rollback/{meta.Name}";
-            dataPath = !string.IsNullOrWhiteSpace(meta.DataPath)
-                   ? (Path.IsPathRooted(meta.DataPath) ? meta.DataPath : $"{installBase}/{meta.DataPath}")
-                   : $"{installBase}/.data/{meta.Name}";
+
+            // Persistent data is managed by systemd via StateDirectory (/var/lib/bangka/<name>),
+            // auto-owned by the service's transient UID. A package's relative dataPath
+            // becomes a sub-directory; an absolute dataPath can't be honoured under
+            // DynamicUser (ProtectSystem/UID recycling), so we fall back to the managed dir.
+            var stateRelative = $"bangka/{meta.Name}";
+            dataPath = $"{Constants.StateBase}/{meta.Name}";
+            if (!string.IsNullOrWhiteSpace(meta.DataPath))
+            {
+                if (Path.IsPathRooted(meta.DataPath))
+                    WriteWithIcon(tabCount, IconType.Warning,
+                        $"Package requests absolute data path [white]{Markup.Escape(meta.DataPath)}[/]; under DynamicUser, data is managed at [white]{dataPath}[/].");
+                else
+                {
+                    var rel = meta.DataPath.Trim('/');
+                    stateRelative = $"bangka/{meta.Name}/{rel}";
+                    dataPath = $"{Constants.StateBase}/{meta.Name}/{rel}";
+                }
+            }
+            svcConfig.StateDirectory = stateRelative;
 
             // Bangka owns the environment file: written from the local .env at deploy
             // time (never bundled in the package), and wired into the unit here.
             var envFilePath = $"{installBase}/.env/{meta.Name}.env";
             svcConfig.EnvironmentFile = envFilePath;
 
-            session.RunPrivileged($"mkdir -p {ShellUtil.Quote(rollbackDir)}");
+            session.Run($"mkdir -p {ShellUtil.Quote(rollbackDir)}");
 
             // ── Same-version / same-checksum guard ────────────────────────────
             var remoteMetaPath = $"{installPath}/.bangka-meta.xml";
@@ -567,7 +543,7 @@ public static class DeployCommand
                         if (sameVersion && sameChecksum)
                         {
                             WriteWithIcon(tabCount, IconType.Warning, $"[yellow]Same package already deployed:[/] [white]{meta.Name}[/] v[white]{meta.Version}[/] (checksum matches).");
-                            var redeploy = AnsiConsole.Confirm("  Redeploy anyway?", defaultValue: false);
+                            var redeploy = ConsolePrompt.Confirm("  Redeploy anyway?", defaultValue: false);
                             if (!redeploy)
                             {
                                 AuditLog.Record(new AuditRecord
@@ -577,7 +553,7 @@ public static class DeployCommand
                                     Version = meta.Version,
                                     Checksum = meta.Checksum,
                                     Host = opts.Host,
-                                    SshUser = opts.SshUser,
+                                    SshUser = sshUser,
                                     KeyPath = opts.KeyPath,
                                     Signed = File.Exists(opts.PackagePath + ".sig"),
                                     Result = "cancelled",
@@ -601,7 +577,7 @@ public static class DeployCommand
             {
                 var stamp = DateTime.UtcNow.ToString(Constants.SnapshotStampFormat);
                 var snap = $"{rollbackDir}/{stamp}";
-                var (snapCode, _, snapErr) = session.RunPrivileged(
+                var (snapCode, _, snapErr) = session.Run(
                     $"cp -a {ShellUtil.Quote(installPath)} {ShellUtil.Quote(snap)}");
                 if (snapCode != 0)
                     WriteWithIcon(tabCount, IconType.Warning, $"Snapshot creation failed: {Markup.Escape(snapErr)}");
@@ -612,7 +588,7 @@ public static class DeployCommand
                 PruneSnapshots(session, rollbackDir, opts.MaxSnapshots);
             }
 
-            session.RunPrivileged($"mkdir -p {installPath}");
+            session.Run($"mkdir -p {installPath}");
 
             var (svcExists, _, _) = session.Run($"test -f {serviceFile} && echo 'exists'");
             if (svcExists != 0)
@@ -620,7 +596,7 @@ public static class DeployCommand
             else
             {
                 WriteWithIcon(tabCount, IconType.Info, $"Existing service unit found — will overwrite.");
-                session.RunPrivileged($"systemctl stop {meta.Name} 2>/dev/null || true");
+                session.Helper("svc", "stop", meta.Name);
             }
 
             // Resolve dotnet on remote
@@ -628,6 +604,7 @@ public static class DeployCommand
             var dotnetExe = dotnetPath.Trim();
             if (string.IsNullOrEmpty(dotnetExe)) dotnetExe = "/usr/bin/dotnet";
 
+            svcConfig.ServiceName = meta.Name; // helper requires SyslogIdentifier == unit name
             svcConfig.WorkingDirectory = installPath;
             svcConfig.ExecStart = $"{dotnetExe} {installPath}/{meta.EntryDll}";
             WriteWithIcon(tabCount, IconType.Info, $"ExecStart: {svcConfig.ExecStart}");
@@ -635,20 +612,10 @@ public static class DeployCommand
             if (!string.IsNullOrWhiteSpace(svcConfig.EnvironmentFile))
                 WriteWithIcon(tabCount, IconType.Info, $"EnvironmentFile: {svcConfig.EnvironmentFile}");
 
-            var localUnitTmp = Path.GetTempFileName();
-            try
-            {
-                File.WriteAllText(localUnitTmp, svcConfig.ToUnitFileContent());
-                var remoteUnitTmp = $"/tmp/{meta.Name}-{Guid.NewGuid():N}.service";
-                session.Upload(localUnitTmp, remoteUnitTmp);
-                session.RunPrivilegedOrThrow($"mv {remoteUnitTmp} {serviceFile}");
-            }
-            finally
-            {
-                File.Delete(localUnitTmp);
-            }
-            session.RunPrivileged($"chmod 644 {serviceFile}");
-            session.RunPrivileged("systemctl daemon-reload");
+            // The helper validates the unit (DynamicUser, fixed paths, no privileged
+            // Exec prefixes) before installing it and reloading systemd.
+            session.Stage(svcConfig.ToUnitFileContent(), $"{meta.Name}.service");
+            session.HelperOrThrow("unit-install", meta.Name);
             Pass(tabCount, "Rollback snapshot created and systemd unit registered.");
 
             // ── STEP 7 — Cloudflare prerequisites ────────────────────────────
@@ -680,10 +647,14 @@ public static class DeployCommand
             // ── STEP 8 — Extract + install files ─────────────────────────────
             MakeTitle($"\nInstalling to {installPath}");
 
-            var remoteExtract = $"/tmp/bangka-extract-{Guid.NewGuid():N}";
-            session.Run($"mkdir -p {remoteExtract}");
+            var remoteExtract = $"{RemoteHelper.StagingDir}/bangka-extract-{Guid.NewGuid():N}";
+            session.Run($"mkdir -p {ShellUtil.Quote(remoteExtract)}");
 
-            // Prefer python3 for extraction (avoids unzip PATH issues over non-login SSH)
+            // Prefer python3 for extraction (avoids unzip PATH issues over non-login SSH).
+            // Both paths extract ONLY the data/ members: zipfile.extract() sanitises
+            // member names (strips leading '/' and '..'), and scoping unzip to 'data/*'
+            // relies on unzip's own refusal of traversal paths — together this blocks
+            // Zip-Slip writes outside the extraction dir from a crafted archive.
             var (py3Avail, _, _) = session.Run("which python3");
             if (py3Avail == 0)
             {
@@ -693,14 +664,15 @@ public static class DeployCommand
             }
             else
             {
-                session.RunOrThrow($"unzip -q {remoteTemp} -d {remoteExtract}");
+                session.RunOrThrow(
+                    $"unzip -q {ShellUtil.Quote(remoteTemp)} {ShellUtil.Quote("data/*")} -d {ShellUtil.Quote(remoteExtract)}");
             }
 
             // Verify data/ dir landed
-            var (dataCheck, _, _) = session.Run($"test -d {remoteExtract}/data && echo yes");
+            var (dataCheck, _, _) = session.Run($"test -d {ShellUtil.Quote(remoteExtract + "/data")} && echo yes");
             if (dataCheck != 0)
             {
-                session.Run($"rm -rf {remoteExtract} {remoteTemp}");
+                session.Run($"rm -rf {ShellUtil.Quote(remoteExtract)} {ShellUtil.Quote(remoteTemp)}");
                 await RollbackAsync(session, meta.Name, installPath, rollbackDir, serviceFile);
                 Fail("Extraction failed — data/ directory not found in archive.");
                 return 1;
@@ -710,33 +682,33 @@ public static class DeployCommand
             // files in, and only remove the previous copy on success. If the copy
             // fails, restore the previous install so we never leave a half-written dir.
             var prevPath = $"{installPath}.prev";
-            session.RunPrivileged($"rm -rf {ShellUtil.Quote(prevPath)}");
-            session.RunPrivileged($"test -d {ShellUtil.Quote(installPath)} && mv {ShellUtil.Quote(installPath)} {ShellUtil.Quote(prevPath)} || true");
-            session.RunPrivilegedOrThrow($"mkdir -p {ShellUtil.Quote(installPath)}");
-            var (cpCode, _, cpErr) = session.RunPrivileged(
+            session.Run($"rm -rf {ShellUtil.Quote(prevPath)}");
+            session.Run($"test -d {ShellUtil.Quote(installPath)} && mv {ShellUtil.Quote(installPath)} {ShellUtil.Quote(prevPath)} || true");
+            session.RunOrThrow($"mkdir -p {ShellUtil.Quote(installPath)}");
+            var (cpCode, _, cpErr) = session.Run(
                 $"cp -r {ShellUtil.Quote(remoteExtract + "/data/.")} {ShellUtil.Quote(installPath + "/")}");
             if (cpCode != 0)
             {
                 // Restore the previous install directory.
-                session.RunPrivileged($"rm -rf {ShellUtil.Quote(installPath)}");
-                session.RunPrivileged($"test -d {ShellUtil.Quote(prevPath)} && mv {ShellUtil.Quote(prevPath)} {ShellUtil.Quote(installPath)} || true");
+                session.Run($"rm -rf {ShellUtil.Quote(installPath)}");
+                session.Run($"test -d {ShellUtil.Quote(prevPath)} && mv {ShellUtil.Quote(prevPath)} {ShellUtil.Quote(installPath)} || true");
                 session.Run($"rm -rf {ShellUtil.Quote(remoteExtract)} {ShellUtil.Quote(remoteTemp)}");
                 await RollbackAsync(session, meta.Name, installPath, rollbackDir, serviceFile);
                 Fail($"Failed to copy files into install directory: {Markup.Escape(cpErr)}");
                 return 1;
             }
-            session.RunPrivileged($"rm -rf {ShellUtil.Quote(prevPath)}");
+            session.Run($"rm -rf {ShellUtil.Quote(prevPath)}");
 
             // Verify entry DLL landed
             var (dllCode, dllOut, _) = session.Run(
-                $"test -f {installPath}/{meta.EntryDll} && echo 'found' || echo 'MISSING'");
+                $"test -f {ShellUtil.Quote($"{installPath}/{meta.EntryDll}")} && echo 'found' || echo 'MISSING'");
             var dllStatus = dllOut.Trim();
             WriteWithIcon(tabCount, IconType.Info, $"Entry DLL ({Markup.Escape(meta.EntryDll)}): " +
                 $"{(dllStatus == "found" ? "[green]found[/]" : "[red]MISSING[/]")}");
 
             if (dllStatus != "found")
             {
-                session.Run($"rm -rf {remoteExtract} {remoteTemp}");
+                session.Run($"rm -rf {ShellUtil.Quote(remoteExtract)} {ShellUtil.Quote(remoteTemp)}");
                 await RollbackAsync(session, meta.Name, installPath, rollbackDir, serviceFile);
                 Fail($"Entry DLL '{meta.EntryDll}' was not found after extraction. Check your --dll flag.");
                 return 1;
@@ -745,48 +717,23 @@ public static class DeployCommand
             // Write cloudflared config if applicable
             if (meta.HasCloudflare && cfConfig != null)
             {
-                session.RunPrivileged("mkdir -p /etc/cloudflared");
-                var cfMainConfig = "/etc/cloudflared/config.yml";
-                var cfCfgPath = $"/etc/cloudflared/{meta.Name}.yml";
-
-                // Check if a global cloudflared config already exists
-                var (mainExists, _, _) = session.RunPrivileged($"test -f {cfMainConfig} && echo yes");
-                if (mainExists == 0)
-                {
-                    // Append-mode: check if this hostname is already registered
-                    var (_, cfYamlContent, _) = session.RunPrivileged($"cat {cfMainConfig}");
-                    if (cfYamlContent.Contains(cfConfig.Hostname))
-                    {
-                        AnsiConsole.MarkupLine($"[grey]Cloudflare: hostname {cfConfig.Hostname} already present in {cfMainConfig} — skipping.[/]");
-                    }
-                    else
-                    {
-                        // Insert new ingress rule before the catch-all http_status:404 line
-                        var ingressRule = EscapeForShell(cfConfig.ToIngressRule());
-                        session.Run(
-                            $"sed -i '/  - service: http_status:404/i {cfConfig.ToIngressRule().Replace("/", @"\/")}' {cfMainConfig} 2>/dev/null " +
-                            $"|| printf '\n{cfConfig.ToIngressRule()}\n' >> {cfMainConfig}");
-                        WriteWithIcon(tabCount, IconType.Info, $"Cloudflare: ingress rule for {cfConfig.Hostname} appended to {cfMainConfig}");
-                    }
-                }
+                var (cfCode, cfOut, cfErr) = session.Helper("cf-add", meta.Name, cfConfig.Hostname,
+                    cfConfig.ServiceUrl, cfConfig.TunnelId, cfConfig.CredentialsFile);
+                if (cfCode != 0)
+                    WriteWithIcon(tabCount, IconType.Warning, $"Cloudflare config not updated: {Markup.Escape(cfErr)}");
+                else if (cfOut.Trim() == "exists")
+                    WriteWithIcon(tabCount, IconType.Info, $"Cloudflare: {Markup.Escape(cfConfig.Hostname)} already routed — skipping.");
                 else
-                {
-                    // No global config — write a per-service config file
-                    var cfYaml = EscapeForShell(cfConfig.ToConfigYaml());
-                    session.Run($"printf '%s' {cfYaml} > {cfCfgPath}");
-                    WriteWithIcon(tabCount, IconType.Info, $"Cloudflare: new config written to {cfCfgPath}");
-                }
-
-                // Reload cloudflared to pick up the change
-                session.Run("systemctl reload cloudflared 2>/dev/null || systemctl restart cloudflared 2>/dev/null || true");
-                WriteWithIcon(tabCount, IconType.Info, "Cloudflare: cloudflared reloaded.");
+                    WriteWithIcon(tabCount, IconType.Info, $"Cloudflare: ingress for {Markup.Escape(cfConfig.Hostname)} added, cloudflared reloaded.");
+                if (cfCode == 0)
+                    session.Run($"mkdir -p {installBase}/.cloudflare && printf '%s\\n' {ShellUtil.Quote(cfConfig.Hostname)} > {ShellUtil.Quote($"{installBase}/.cloudflare/{meta.Name}.host")}");
             }
 
-            // ── Data directory setup ──────────────────────────────────────────
-            session.RunPrivileged($"mkdir -p {ShellUtil.Quote(dataPath)}");
-            session.RunPrivileged($"chown -R {ShellUtil.Quote($"{svcConfig.User}:{svcConfig.User}")} {ShellUtil.Quote(dataPath)}");
-            session.RunPrivileged($"chmod 750 {ShellUtil.Quote(dataPath)}");
-            WriteWithIcon(tabCount, IconType.Info, $"Data directory ready: [bold]{dataPath}[/]");
+            // ── Data directory ────────────────────────────────────────────────
+            // No manual mkdir/chown here: systemd creates the StateDirectory
+            // (/var/lib/bangka/<name>) on service start and chowns it to the
+            // service's transient DynamicUser UID. DATA_PATH (below) points at it.
+            WriteWithIcon(tabCount, IconType.Info, $"Data directory (systemd-managed): [bold]{dataPath}[/]");
 
             // ── Environment file (secrets) ────────────────────────────────────
             // Merge order: profile envVars, then local .env (wins on conflict),
@@ -826,39 +773,37 @@ public static class DeployCommand
             var envContent = "# Generated by Bangka — managed file, do not edit by hand\n"
                 + string.Join("\n", envMap.Select(kv => $"{kv.Key}={kv.Value}")) + "\n";
             var envDir = envFilePath[..envFilePath.LastIndexOf('/')];
-            session.RunPrivilegedOrThrow($"mkdir -p {ShellUtil.Quote(envDir)}");
-            var tmpEnv = $"/tmp/bangka-env-{Guid.NewGuid():N}.tmp";
+            session.RunOrThrow($"mkdir -p {ShellUtil.Quote(envDir)} && chmod 700 {ShellUtil.Quote(envDir)}");
+            var tmpEnv = $"{envDir}/.{meta.Name}.env.tmp";
+            session.RunOrThrow($"rm -f {ShellUtil.Quote(tmpEnv)} && umask 077 && : > {ShellUtil.Quote(tmpEnv)}");
             session.UploadText(envContent, tmpEnv);
-            session.RunPrivilegedOrThrow($"mv {ShellUtil.Quote(tmpEnv)} {ShellUtil.Quote(envFilePath)}");
-            session.RunPrivileged($"chown root:root {ShellUtil.Quote(envFilePath)}");
-            session.RunPrivileged($"chmod 600 {ShellUtil.Quote(envFilePath)}");
+            session.RunOrThrow($"chmod 600 {ShellUtil.Quote(tmpEnv)} && mv -f {ShellUtil.Quote(tmpEnv)} {ShellUtil.Quote(envFilePath)}");
             WriteWithIcon(tabCount, IconType.Info,
-                $"Environment file written: [bold]{envFilePath}[/] ({envMap.Count} var(s), 0600 root:root)");
+                $"Environment file written: [bold]{envFilePath}[/] ({envMap.Count} var(s), 0600)");
 
-            session.RunPrivileged("systemctl daemon-reload");
             var localMetaTmp = Path.GetTempFileName();
             try
             {
                 // Serialize the full metadata (correct <name> tag, unlike the old
                 // hand-built XML that wrote <n>) so the same-version guard can read it back.
                 meta.Serialize(localMetaTmp);
-                var remoteMetaTmp = $"/tmp/{meta.Name}-meta-{Guid.NewGuid():N}.xml";
+                var remoteMetaTmp = $"{RemoteHelper.StagingDir}/{meta.Name}-meta-{Guid.NewGuid():N}.xml";
                 session.Upload(localMetaTmp, remoteMetaTmp);
-                session.RunPrivilegedOrThrow($"mv {ShellUtil.Quote(remoteMetaTmp)} {ShellUtil.Quote($"{installPath}/.bangka-meta.xml")}");
+                session.RunOrThrow($"mv {ShellUtil.Quote(remoteMetaTmp)} {ShellUtil.Quote($"{installPath}/.bangka-meta.xml")}");
             }
             finally
             {
                 File.Delete(localMetaTmp);
             }
 
-            session.Run($"rm -rf {remoteExtract} {remoteTemp}");
+            session.Run($"rm -rf {ShellUtil.Quote(remoteExtract)} {ShellUtil.Quote(remoteTemp)}");
             Pass(tabCount, $"Files installed to {installPath}.");
 
             // ── STEP 9 — Start service and health check ───────────────────────
             MakeTitle("\nStarting service and verifying health");
 
-            session.RunPrivileged($"systemctl enable {meta.Name}");
-            session.RunPrivileged($"systemctl start {meta.Name}");
+            session.Helper("svc", "enable", meta.Name);
+            session.HelperOrThrow("svc", "start", meta.Name);
 
             bool healthy = false;
             const int maxAttempts = 8;
@@ -889,7 +834,7 @@ public static class DeployCommand
                 AnsiConsole.MarkupLine($"{Markup.Escape(statusOut)}");
 
                 // ── journal lines (configurable via --err-lines) ──────────────
-                var (_, journalOut, _) = session.RunPrivileged(
+                var (_, journalOut, _) = session.Run(
                     $"journalctl -u {meta.Name} --no-pager -n {opts.ErrLines} --output short-precise");
                 AnsiConsole.Write(new Rule($"[red]Journal (last {opts.ErrLines} lines)[/]").RuleStyle("red"));
                 AnsiConsole.MarkupLine($"{Markup.Escape(journalOut)}");
@@ -900,20 +845,17 @@ public static class DeployCommand
                 AnsiConsole.MarkupLine($"{Markup.Escape(unitOut)}");
 
                 // ── EnvironmentFile hint if set but missing ───────────────────
+                // Note: `test -f X && echo ok || echo missing` always exits 0, so the
+                // presence check must read stdout, not the exit code.
                 if (!string.IsNullOrWhiteSpace(svcConfig.EnvironmentFile))
                 {
-                    var (envMissing, _, _) = session.Run(
-                        $"test -f {svcConfig.EnvironmentFile} && echo ok || echo missing");
-                    if (envMissing != 0)
-                    {
-                        var (_, envStatus, _) = session.Run(
-                            $"test -f {svcConfig.EnvironmentFile} && echo ok || echo missing");
-                        if (envStatus.Trim() == "missing")
-                            AnsiConsole.MarkupLine(
-                                $"\n[yellow]Hint:[/] EnvironmentFile [white]{svcConfig.EnvironmentFile}[/] " +
-                                $"does not exist on the remote — this is likely the cause of startup failure.\n" +
-                                $"Create it with the required variables and run [cyan]systemctl start {meta.Name}[/] manually.");
-                    }
+                    var (_, envStatus, _) = session.Run(
+                        $"test -f {ShellUtil.Quote(svcConfig.EnvironmentFile)} && echo ok || echo missing");
+                    if (envStatus.Trim() == "missing")
+                        AnsiConsole.MarkupLine(
+                            $"\n[yellow]Hint:[/] EnvironmentFile [white]{svcConfig.EnvironmentFile}[/] " +
+                            $"does not exist on the remote — this is likely the cause of startup failure.\n" +
+                            $"Create it with the required variables and run [cyan]systemctl start {meta.Name}[/] manually.");
                 }
 
                 AnsiConsole.WriteLine();
@@ -926,7 +868,7 @@ public static class DeployCommand
                     Version = meta.Version,
                     Checksum = meta.Checksum,
                     Host = opts.Host,
-                    SshUser = opts.SshUser,
+                    SshUser = sshUser,
                     KeyPath = opts.KeyPath,
                     Signed = File.Exists(opts.PackagePath + ".sig"),
                     Result = "failed",
@@ -946,7 +888,7 @@ public static class DeployCommand
             Version = meta.Version,
             Checksum = meta.Checksum,
             Host = opts.Host,
-            SshUser = opts.SshUser,
+            SshUser = sshUser,
             KeyPath = opts.KeyPath,
             Signed = File.Exists(opts.PackagePath + ".sig"),
             Result = "success"
@@ -969,8 +911,7 @@ public static class DeployCommand
         string installPath, string rollbackDir, string serviceFile)
     {
         WriteWithIcon(0, IconType.Warning, "Rolling back...");
-        session.RunPrivileged($"systemctl stop {ShellUtil.Quote(serviceName)} 2>/dev/null || true");
-        session.RunPrivileged($"systemctl disable {ShellUtil.Quote(serviceName)} 2>/dev/null || true");
+        session.Helper("svc", "stop", serviceName);
 
         // Pick the newest snapshot BY NAME — the yyyyMMdd-HHmmss stamp sorts
         // chronologically. Do NOT use `ls -t`: cp -a preserves source mtimes,
@@ -981,19 +922,18 @@ public static class DeployCommand
         if (!string.IsNullOrEmpty(latestSnap))
         {
             var snapPath = $"{rollbackDir}/{latestSnap}";
-            session.RunPrivileged($"rm -rf {ShellUtil.Quote(installPath)}");
-            var (cpCode, _, cpErr) = session.RunPrivileged(
+            session.Run($"rm -rf {ShellUtil.Quote(installPath)}");
+            var (cpCode, _, cpErr) = session.Run(
                 $"cp -a {ShellUtil.Quote(snapPath)} {ShellUtil.Quote(installPath)}");
             if (cpCode != 0)
                 WriteWithIcon(0, IconType.Error, $"Snapshot restore copy failed: {Markup.Escape(cpErr)}");
-            session.RunPrivileged($"systemctl start {ShellUtil.Quote(serviceName)} 2>/dev/null || true");
+            session.Helper("svc", "start", serviceName);
             WriteWithIcon(0, IconType.Info, $"Restored snapshot: {latestSnap}");
         }
         else
         {
-            session.RunPrivileged($"rm -rf {ShellUtil.Quote(installPath)}");
-            session.RunPrivileged($"rm -f {ShellUtil.Quote(serviceFile)}");
-            session.RunPrivileged("systemctl daemon-reload");
+            session.Run($"rm -rf {ShellUtil.Quote(installPath)}");
+            session.Helper("unit-remove", serviceName);
             WriteWithIcon(0, IconType.Info, "No prior snapshot — installation fully removed.");
         }
         return Task.CompletedTask;
@@ -1011,7 +951,7 @@ public static class DeployCommand
                         .ToList();
         if (snaps.Count <= max) return;
         foreach (var old in snaps.Take(snaps.Count - max))
-            session.RunPrivileged($"rm -rf {ShellUtil.Quote($"{rollbackDir}/{old}")}");
+            session.Run($"rm -rf {ShellUtil.Quote($"{rollbackDir}/{old}")}");
     }
 
     /// <summary>
@@ -1032,11 +972,6 @@ public static class DeployCommand
         return File.Exists(".env") ? Path.GetFullPath(".env") : null;
     }
 
-    private static string EscapeForShell(string content)
-    {
-        var b64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(content));
-        return $"\"$(echo {b64} | base64 -d)\"";
-    }
 
     private enum IconType
     {

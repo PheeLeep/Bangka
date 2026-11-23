@@ -249,7 +249,7 @@ public static class BuildCommand
                 catch (Exception ex)
                 {
                     AnsiConsole.MarkupLine($"[red]Signing failed:[/] {Markup.Escape(ex.Message)}");
-                    AnsiConsole.MarkupLine("  [grey]Package was built but not signed. Run keygen first.[/]");
+                    AnsiConsole.MarkupLine("  [grey]Package was built but not signed. Generate a signing key with 'bangka trust init', or point --signing-key at an existing key.[/]");
                 }
             }
 

@@ -4,7 +4,20 @@ namespace bangka_lib;
 
 public sealed class Constants
 {
-    public const string BangkaDeployUserName = "bangka-deploy";
+    /// <summary>
+    /// Root of Bangka-managed service installs on the remote. A system location
+    /// (not the deploy user's home) so services can run under a systemd
+    /// DynamicUser — a transient UID cannot traverse a user's home directory,
+    /// and DynamicUser sandboxes /home anyway. Holds &lt;name&gt;, .rollback/, .env/.
+    /// </summary>
+    public const string ServicesBase = "/srv/bangka";
+
+    /// <summary>
+    /// Parent of per-service systemd StateDirectory data dirs (/var/lib/bangka/&lt;name&gt;).
+    /// systemd creates these and re-chowns them to the service's transient UID on
+    /// each start, giving DynamicUser services persistent, isolated storage.
+    /// </summary>
+    public const string StateBase = "/var/lib/bangka";
 
     /// <summary>
     /// Timestamp format used to name rollback snapshot directories.

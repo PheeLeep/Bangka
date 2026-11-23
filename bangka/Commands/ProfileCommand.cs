@@ -1,5 +1,6 @@
 using System;
 using ArgSharp.Args;
+using bangka.Objects;
 using bangka.Properties;
 using Spectre.Console;
 
@@ -85,7 +86,7 @@ public static class ProfileCommand
         if (File.Exists(existingPath) && !isUpdate)
         {
             AnsiConsole.MarkupLine($"[yellow]Profile '{profileName}' already exists.[/]");
-            if (!AnsiConsole.Confirm("Overwrite?", defaultValue: false))
+            if (!ConsolePrompt.Confirm("Overwrite?", defaultValue: false))
             {
                 AnsiConsole.MarkupLine("[grey]Cancelled.[/]");
                 return 1;
@@ -285,7 +286,7 @@ public static class ProfileCommand
             return 1;
         }
 
-        if (!AnsiConsole.Confirm($"[yellow]Delete profile '{profileName}'?[/]", defaultValue: false))
+        if (!ConsolePrompt.Confirm($"[yellow]Delete profile '{profileName}'?[/]", defaultValue: false))
         {
             AnsiConsole.MarkupLine("[grey]Cancelled.[/]");
             return 0;

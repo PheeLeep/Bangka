@@ -51,7 +51,7 @@ public static class PackageSigner
 
         if (!File.Exists(privateKeyPath))
             throw new FileNotFoundException(
-                $"Signing key not found at {privateKeyPath}. Run: bangka keygen");
+                $"Signing key not found at {privateKeyPath}. Generate one with: bangka trust init --ssh-host <host>");
 
         var keyPem = File.ReadAllText(privateKeyPath);
         using var ecdsa = ECDsa.Create();
@@ -95,7 +95,7 @@ public static class PackageSigner
 
         if (!File.Exists(publicKeyPath))
             return (false,
-                $"Public key not found at {publicKeyPath}. Run: bangka keygen");
+                $"Public key not found at {publicKeyPath}. Generate one with: bangka trust init --ssh-host <host>");
 
         var sigPath = packagePath + ".sig";
         if (!File.Exists(sigPath))
