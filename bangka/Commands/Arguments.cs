@@ -25,6 +25,8 @@ public class Arguments
         arg.AddArgument<bool>(["--sign"], helpMsg: "Whether to sign the package (default: false)");
         arg.AddArgument<string>(["--signing-key"], helpMsg: "Path to the signing key (required if --sign is true)");
         arg.AddArgument<string>(["--out"], helpMsg: "The output directory for the generated package (default: current directory)");
+        arg.AddArgument<string>(["--memory-max"], helpMsg: "systemd MemoryMax for the service, e.g. 256M (optional)");
+        arg.AddArgument<string>(["--cpu-quota"], helpMsg: "systemd CPUQuota for the service, e.g. 50% (optional)");
         arg.AddArgument<string>(["--data-path"], helpMsg: "Relative sub-path for persistent data under the systemd-managed StateDirectory (/var/lib/bangka/<name>). Exposed as DATA_PATH at deploy time. Absolute paths are not honoured under DynamicUser.");
     }
 
@@ -91,6 +93,11 @@ public class Arguments
         public string? EnvFile { get; set; }
 
         public string? DataPath { get; set; }
+
+        // Optional systemd resource caps (e.g. "256M", "50%")
+        public string? MemoryMax { get; set; }
+        public string? CpuQuota { get; set; }
+
         // Package signing
         public bool Sign { get; set; } = false;
         public string? SigningKeyPath { get; set; }
@@ -128,6 +135,8 @@ public class Arguments
             if (args.SingleOrDefault(a => a.Parameters.Contains("--data-path")) is ArgStore<string> dataPath
                 && !string.IsNullOrWhiteSpace(dataPath.Value))
                 a.DataPath = dataPath.Value;
+            if (args.SingleOrDefault(a => a.Parameters.Contains("--memory-max")) is ArgStore<string> memMax && !string.IsNullOrWhiteSpace(memMax.Value)) a.MemoryMax = memMax.Value;
+            if (args.SingleOrDefault(a => a.Parameters.Contains("--cpu-quota")) is ArgStore<string> cpuQ && !string.IsNullOrWhiteSpace(cpuQ.Value)) a.CpuQuota = cpuQ.Value;
             if (a.Sign && string.IsNullOrWhiteSpace(a.SigningKeyPath))
                 throw new ArgumentException("Signing key path must be provided when --sign is true");
 

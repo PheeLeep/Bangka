@@ -81,6 +81,17 @@ public class Program
         ArgInvoke? listInvoke = null, statusInvoke = null, logsInvoke = null,
                    rollbackInvoke = null, uninstallInvoke = null, uiInvoke = null;
 
+        ArgInvoke? initInvoke = null, upInvoke = null;
+        initInvoke = ArgSharpClass.AddArgumentAction(["init"],
+            () => Environment.Exit(Guard(() => RepoCommands.Init(initInvoke!))),
+            "Create a bangka.yml for the .NET project in this repo");
+        RepoCommands.LoadInit(initInvoke);
+
+        upInvoke = ArgSharpClass.AddArgumentAction(["up"],
+            () => Environment.Exit(Guard(() => RepoCommands.Up(upInvoke!))),
+            "Publish, package and deploy this repo using bangka.yml");
+        RepoCommands.LoadUp(upInvoke);
+
         uiInvoke = ArgSharpClass.AddArgumentAction(["ui"],
             () => Environment.Exit(Guard(() => UiCommand.Run(uiInvoke!))),
             "Interactive dashboard for a remote host (services, logs, status)");

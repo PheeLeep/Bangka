@@ -2,6 +2,7 @@ using System;
 using System.IO.Compression;
 using ArgSharp.Args;
 using bangka.Objects;
+using bangka.Services;
 using bangka.Properties;
 using bangka_lib;
 using bangka_lib.Objects;
@@ -63,195 +64,41 @@ public static class BuildCommand
 
         AnsiConsole.MarkupLine($"[bold cyan]Building package[/] [white]{opts.Name}[/] v[white]{opts.Version}[/]\n");
 
-        // ── Resolve entry DLL before entering Progress (Prompt can't run inside Progress) ──
+        // ── Resolve entry DLL (prompt only when ambiguous) ──
         string entryDll;
-        if (!string.IsNullOrWhiteSpace(opts.EntryDll))
-        {
-            var explicitPath = Path.Combine(opts.PublishDir, opts.EntryDll);
-            if (!File.Exists(explicitPath))
-            {
-                AnsiConsole.MarkupLine($"[red]--dll '{opts.EntryDll}' not found in publish directory: {opts.PublishDir}[/]");
-                return 1;
-            }
-            entryDll = opts.EntryDll;
-            AnsiConsole.MarkupLine($"Entry DLL (explicit): [bold]{entryDll}[/]");
-        }
-        else
-        {
-            var runtimeConfigs = Directory.GetFiles(opts.PublishDir, "*.runtimeconfig.json",
-                SearchOption.TopDirectoryOnly);
-            if (runtimeConfigs.Length == 1)
-            {
-                entryDll = Path.GetFileName(runtimeConfigs[0]).Replace(".runtimeconfig.json", ".dll");
-                AnsiConsole.MarkupLine($"Entry DLL (auto-detected): [bold]{entryDll}[/]");
-            }
-            else if (runtimeConfigs.Length > 1)
-            {
-                var nameMatch = runtimeConfigs.FirstOrDefault(r =>
-                    Path.GetFileName(r).StartsWith(opts.Name, StringComparison.OrdinalIgnoreCase));
-                if (nameMatch != null)
-                {
-                    entryDll = Path.GetFileName(nameMatch).Replace(".runtimeconfig.json", ".dll");
-                    AnsiConsole.MarkupLine($"Entry DLL (matched by name): [bold]{entryDll}[/]");
-                }
-                else
-                {
-                    AnsiConsole.MarkupLine("[yellow]Multiple entry points found. Pick the correct DLL:[/]");
-                    var choices = runtimeConfigs
-                        .Select(r => Path.GetFileName(r).Replace(".runtimeconfig.json", ".dll"))
-                        .ToList();
-                    entryDll = AnsiConsole.Prompt(
-                        new SelectionPrompt<string>()
-                            .Title("[cyan]Which is the entry DLL?[/]")
-                            .AddChoices(choices));
-                    AnsiConsole.MarkupLine($"Entry DLL (selected): [bold]{entryDll}[/]");
-                }
-            }
-            else
-            {
-                entryDll = $"{opts.Name}.dll";
-                AnsiConsole.MarkupLine($"[yellow]No .runtimeconfig.json found — defaulting to {entryDll}[/]");
-            }
-        }
-
-        var stagingDir = Path.Combine(Path.GetTempPath(), $"bangka-build-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(stagingDir);
-
         try
         {
-            await AnsiConsole.Progress()
-               .AutoRefresh(true)
-               .Columns(
-                   new TaskDescriptionColumn(),
-                   new ProgressBarColumn(),
-                   new SpinnerColumn())
-               .StartAsync(async ctx =>
-               {
-                   // ── Step 1: Copy publish output ──────────────────────────
-                   var copyTask = ctx.AddTask("[cyan]Copying publish output[/]");
-                   var dataDir = Path.Combine(stagingDir, "data");
-                   Directory.CreateDirectory(dataDir);
-                   await CopyDirectoryAsync(opts.PublishDir, dataDir, copyTask);
-                   copyTask.StopTask();
+            entryDll = PackageBuilder.ResolveEntryDll(opts) ?? AnsiConsole.Prompt(
+                new SelectionPrompt<string>()
+                    .Title("[yellow]Multiple entry points found.[/] [cyan]Which is the entry DLL?[/]")
+                    .AddChoices(PackageBuilder.EntryDllCandidates(opts.PublishDir)));
+        }
+        catch (FileNotFoundException ex)
+        {
+            AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+            return 1;
+        }
+        AnsiConsole.MarkupLine($"Entry DLL: [bold]{Markup.Escape(entryDll)}[/]");
 
-                   // ── Step 2: Write metadata.xml ───────────────────────────────────────
-                   var metaTask = ctx.AddTask("[cyan]Writing metadata.xml[/]");
-                   var installPath = $"/home/{opts.User}/bangkasvcs/{opts.Name}";
-
-                   // Record the KEY NAMES (not values) from a local .env so deploy can
-                   // warn if a required key is missing. Values/secrets are never packaged;
-                   // the .env is shipped out-of-band at deploy time. --env-file (a local
-                   // path) overrides the ./.env convention.
-                   var requiredEnvKeys = new List<string>();
-                   var localEnv = !string.IsNullOrWhiteSpace(opts.EnvFile) && File.Exists(opts.EnvFile)
-                       ? opts.EnvFile
-                       : (File.Exists(".env") ? ".env" : null);
-                   if (localEnv != null)
-                   {
-                       requiredEnvKeys = File.ReadAllLines(localEnv)
-                           .Where(l => !string.IsNullOrWhiteSpace(l) && !l.TrimStart().StartsWith('#') && l.Contains('='))
-                           .Select(l => l.Split('=')[0].Trim())
-                           .Where(k => !string.IsNullOrWhiteSpace(k))
-                           .ToList();
-                       AnsiConsole.MarkupLine($"Recorded {requiredEnvKeys.Count} env key name(s) from [bold]{localEnv}[/] (values not packaged).");
-                   }
-
-                   var meta = new PackageMetadata
-                   {
-                       Name = opts.Name,
-                       Version = opts.Version,
-                       Description = opts.Description,
-                       Author = opts.Author,
-                       AspPort = opts.Port,
-                       AspEnvironment = opts.Environment,
-                       HasCloudflare = opts.HasCloudflare,
-                       EntryDll = entryDll,
-                       BuiltAt = DateTime.UtcNow.ToString("O"),
-                       RequiredEnvKeys = requiredEnvKeys,
-                       DataPath = opts.DataPath ?? string.Empty
-                   };
-                   meta.Serialize(Path.Combine(stagingDir, "metadata.xml"));
-                   metaTask.Value = 100;
-                   metaTask.StopTask();
-
-                   // ── Step 3: Write systemdservice.xml ─────────────────────
-                   var svcTask = ctx.AddTask("[cyan]Writing systemdservice.xml[/]");
-                   var svc = new SystemdServiceConfig
-                   {
-                       ServiceName = opts.Name,
-                       Description = opts.Description.Length > 0 ? opts.Description : $"{opts.Name} ASP.NET service",
-                       User = opts.User,
-                       WorkingDirectory = string.Empty,   // filled in at deploy time
-                       ExecStart = string.Empty,   // filled in at deploy time
-                       Environment = opts.Environment,
-                       AspNetPort = opts.Port,
-                       EnvironmentFile = string.Empty   // Bangka sets the managed path at deploy time
-                   };
-
-                   svc.Serialize(Path.Combine(stagingDir, "systemdservice.xml"));
-                   svcTask.Value = 100;
-                   svcTask.StopTask();
-
-                   // ── Step 4: Write cloudflared.xml (optional) ─────────────
-                   if (opts.HasCloudflare)
-                   {
-                       var cfTask = ctx.AddTask("[cyan]Writing cloudflared.xml[/]");
-                       var cf = new CloudflaredConfig
-                       {
-                           TunnelId = opts.CfTunnelId!,
-                           TunnelName = opts.CfTunnelName!,
-                           Hostname = opts.CfHostname!,
-                           ServiceUrl = $"http://localhost:{opts.Port}",
-                           CredentialsFile = opts.CfCredentials!
-                       };
-                       cf.Serialize(Path.Combine(stagingDir, "cloudflared.xml"));
-                       cfTask.Value = 100;
-                       cfTask.StopTask();
-                   }
-
-                   // ── Step 5: Compute checksum of data dir ──────────────────
-                   var cksumTask = ctx.AddTask("[cyan]Computing SHA-512 checksum[/]");
-                   var dataZipTemp = Path.Combine(Path.GetTempPath(), $"data-{Guid.NewGuid():N}.zip");
-                   ZipFile.CreateFromDirectory(dataDir, dataZipTemp);
-                   var checksum = await ChecksumHelper.ComputeSha512Async(dataZipTemp);
-                   File.Delete(dataZipTemp);
-
-                   // Embed checksum back into metadata
-                   meta.Checksum = checksum;
-                   meta.Serialize(Path.Combine(stagingDir, "metadata.xml"));
-                   cksumTask.Value = 100;
-                   cksumTask.StopTask();
-
-                   // ── Step 6: Zip everything into .bangka ────────────────────
-                   var packTask = ctx.AddTask("[cyan]Creating .bangka archive[/]");
-                   Directory.CreateDirectory(opts.OutDir);
-                   var outFile = Path.Combine(opts.OutDir, $"{opts.Name}-{opts.Version}.bangka");
-                   if (File.Exists(outFile)) File.Delete(outFile);
-                   ZipFile.CreateFromDirectory(stagingDir, outFile);
-                   packTask.Value = 100;
-                   packTask.StopTask();
-               });
-
-            var finalPath = Path.Combine(opts.OutDir, $"{opts.Name}-{opts.Version}.bangka");
+        string finalPath;
+        string signedNote = "[grey]unsigned[/]";
+        try
+        {
+            finalPath = await AnsiConsole.Status().StartAsync("Building package…", ctx =>
+                PackageBuilder.BuildAsync(opts, entryDll, msg =>
+                {
+                    ctx.Status(Markup.Escape(msg));
+                    AnsiConsole.MarkupLine($"[grey]•[/] {Markup.Escape(msg)}");
+                }));
+            if (opts.Sign) signedNote = $"[green]signed[/] → {Path.GetFileName(finalPath)}.sig";
+        }
+        catch (Exception ex)
+        {
+            AnsiConsole.MarkupLine($"[red]Build failed:[/] {Markup.Escape(ex.Message)}");
+            return 1;
+        }
+        {
             var size = new FileInfo(finalPath).Length;
-
-            // ── Sign package if requested ─────────────────────────────────────
-            string signedNote = "[grey]unsigned[/]";
-            if (opts.Sign)
-            {
-                try
-                {
-                    PackageSigner.SignPackage(finalPath, opts.SigningKeyPath);
-                    var sigPath = finalPath + ".sig";
-                    signedNote = $"[green]signed[/] → {Path.GetFileName(sigPath)}";
-                    AnsiConsole.MarkupLine($"[bold green]✓[/] Package signed: {sigPath}");
-                }
-                catch (Exception ex)
-                {
-                    AnsiConsole.MarkupLine($"[red]Signing failed:[/] {Markup.Escape(ex.Message)}");
-                    AnsiConsole.MarkupLine("  [grey]Package was built but not signed. Generate a signing key with 'bangka trust init', or point --signing-key at an existing key.[/]");
-                }
-            }
 
             AnsiConsole.WriteLine();
             var dataPathNote = string.IsNullOrWhiteSpace(opts.DataPath)
@@ -269,30 +116,6 @@ public static class BuildCommand
 
             AnsiConsole.Write(panel);
             return 0;
-        }
-        finally
-        {
-            if (Directory.Exists(stagingDir))
-                Directory.Delete(stagingDir, recursive: true);
-        }
-    }
-
-    private static async Task CopyDirectoryAsync(string src, string dst, ProgressTask task)
-    {
-        var files = Directory.GetFiles(src, "*", SearchOption.AllDirectories);
-        task.MaxValue = files.Length;
-
-        foreach (var file in files)
-        {
-            var rel = Path.GetRelativePath(src, file);
-            var target = Path.Combine(dst, rel);
-            var targetDir = Path.GetDirectoryName(target);
-            if (!string.IsNullOrEmpty(targetDir))
-                Directory.CreateDirectory(targetDir);
-            await using var srcStream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
-            await using var dstStream = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
-            await srcStream.CopyToAsync(dstStream);
-            task.Increment(1);
         }
     }
 }
