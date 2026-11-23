@@ -79,7 +79,13 @@ public class Program
 
         // ── Remote control commands (formerly bangkactl, now over SSH) ──────
         ArgInvoke? listInvoke = null, statusInvoke = null, logsInvoke = null,
-                   rollbackInvoke = null, uninstallInvoke = null;
+                   rollbackInvoke = null, uninstallInvoke = null, uiInvoke = null;
+
+        uiInvoke = ArgSharpClass.AddArgumentAction(["ui"],
+            () => Environment.Exit(Guard(() => UiCommand.Run(uiInvoke!))),
+            "Interactive dashboard for a remote host (services, logs, status)");
+        Arguments.LoadConnectionArgs(uiInvoke);
+        uiInvoke.ArgumentZeroAction = ArgSharpClass.ArgZeroAction.TreatAsSuccess;
 
         listInvoke = ArgSharpClass.AddArgumentAction(["list"],
             () => Environment.Exit(Guard(() => ListCommand.Run(listInvoke!))),

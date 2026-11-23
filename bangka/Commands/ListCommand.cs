@@ -1,7 +1,7 @@
 using ArgSharp.Args;
 using bangka.Objects;
 using bangka_lib;
-using bangka_lib.Objects;
+using bangka.Services;
 using Spectre.Console;
 
 namespace bangka.Commands;
@@ -22,15 +22,8 @@ public static class ListCommand
 
         AnsiConsole.MarkupLine($"[bold]Managed Web Services[/] [grey]on {Markup.Escape(target.Host)}[/]\n");
 
-        var (lsCode, lsOut, _) = session.Run(
-            $"ls -1 {ShellUtil.Quote(basePath)} 2>/dev/null");
-        var services = lsOut.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Select(s => s.Trim())
-            .Where(s => s.Length > 0 && !s.StartsWith('.'))
-            .OrderBy(s => s)
-            .ToList();
-
-        if (lsCode != 0 || services.Count == 0)
+        var services = new RemoteInspector(session).ListServices();
+        if (services.Count == 0)
         {
             AnsiConsole.MarkupLine("[yellow]No services installed yet.[/]");
             AnsiConsole.MarkupLine("[grey]Deploy a package first with [white]bangka deploy[/].[/]");
@@ -44,46 +37,20 @@ public static class ListCommand
             .AddColumn("[grey]Active[/]")
             .AddColumn("[grey]Enabled[/]")
             .AddColumn("[grey]Version[/]")
+            .AddColumn("[grey]Memory[/]")
             .AddColumn("[grey]Snapshots[/]");
 
         foreach (var svc in services)
         {
-            var installPath = $"{basePath}/{svc}";
-            var rollbackDir = $"{basePath}/.rollback/{svc}";
-
-            var (_, active, _) = session.Run($"systemctl is-active {ShellUtil.Quote(svc)} 2>/dev/null");
-            var (_, enabled, _) = session.Run($"systemctl is-enabled {ShellUtil.Quote(svc)} 2>/dev/null");
-            active = active.Trim(); enabled = enabled.Trim();
-
-            string version = "—";
-            var (metaCode, metaXml, _) = session.Run(
-                $"cat {ShellUtil.Quote($"{installPath}/.bangka-meta.xml")} 2>/dev/null");
-            if (metaCode == 0 && !string.IsNullOrWhiteSpace(metaXml))
-            {
-                try
-                {
-                    var tmp = Path.GetTempFileName();
-                    File.WriteAllText(tmp, metaXml);
-                    version = PackageMetadata.Deserialize(tmp).Version;
-                    File.Delete(tmp);
-                    if (string.IsNullOrWhiteSpace(version)) version = "—";
-                }
-                catch { /* leave as — */ }
-            }
-
-            var (_, snapOut, _) = session.Run(
-                $"ls -1 {ShellUtil.Quote(rollbackDir)} 2>/dev/null | wc -l");
-            var snapCount = int.TryParse(snapOut.Trim(), out var n) ? n : 0;
-
-            var activeColor = active == "active" ? "green" : active == "inactive" ? "yellow" : "red";
-            var enabledColor = enabled == "enabled" ? "green" : "grey";
-
+            var activeColor = svc.Active == "active" ? "green" : svc.Active == "inactive" ? "yellow" : "red";
+            var enabledColor = svc.Enabled == "enabled" ? "green" : "grey";
             table.AddRow(
-                $"[bold white]{Markup.Escape(svc)}[/]",
-                $"[{activeColor}]{Markup.Escape(active)}[/]",
-                $"[{enabledColor}]{Markup.Escape(enabled)}[/]",
-                Markup.Escape(version),
-                snapCount > 0 ? $"[grey]{snapCount}[/]" : "[dim]0[/]");
+                $"[bold white]{Markup.Escape(svc.Name)}[/]",
+                $"[{activeColor}]{Markup.Escape(svc.Active)}[/]",
+                $"[{enabledColor}]{Markup.Escape(svc.Enabled is { Length: > 0 } e ? e : "—")}[/]",
+                Markup.Escape(svc.Version),
+                RemoteInspector.FormatBytes(svc.MemoryBytes),
+                svc.Snapshots.Count > 0 ? $"[grey]{svc.Snapshots.Count}[/]" : "[dim]0[/]");
         }
 
         AnsiConsole.Write(table);

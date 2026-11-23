@@ -65,7 +65,7 @@ public sealed class SshSession : IDisposable
             authFactories.Select(f => f()).ToArray());
 
         var ssh = new SshClient(connSsh);
-        var scp = new ScpClient(connScp);
+        var scp = new ScpClient(connScp, Renci.SshNet.RemotePathTransformation.ShellQuote);
 
         // ── Fingerprint trust check ───────────────────────────────────────────
         string? capturedFingerprint = null;
