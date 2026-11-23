@@ -1,5 +1,6 @@
 using ArgSharp.Args;
 using bangka.Objects;
+using bangka.Services;
 using bangka_lib;
 using Spectre.Console;
 
@@ -116,8 +117,6 @@ public static class RollbackCommand
                     .HighlightStyle(Style.Parse("cyan bold")));
         }
 
-        var chosenPath = $"{rollbackDir}/{chosen}";
-
         AnsiConsole.MarkupLine($"\n[yellow]This will stop [white]{Markup.Escape(serviceName)}[/], replace the current install[/]");
         AnsiConsole.MarkupLine($"[yellow]with snapshot [white]{Markup.Escape(chosen)}[/], and restart the service.[/]\n");
         if (!ConsolePrompt.Confirm("[yellow]Proceed with rollback?[/]", defaultValue: false))
@@ -126,30 +125,11 @@ public static class RollbackCommand
             return 0;
         }
 
-        // ── Execute — sequential, synchronous, with restore-on-failure ────────
-        var prevPath = $"{installPath}.prev";
-        bool restored = false;
+        bool healthy;
         try
         {
-            AnsiConsole.MarkupLine("[grey]Stopping service...[/]");
-            session.Helper("svc", "stop", serviceName);
-
-            AnsiConsole.MarkupLine("[grey]Replacing install directory...[/]");
-            session.Run($"rm -rf {ShellUtil.Quote(prevPath)}");
-            session.RunOrThrow($"mv {ShellUtil.Quote(installPath)} {ShellUtil.Quote(prevPath)}");
-            var (cpCode, _, cpErr) = session.Run(
-                $"cp -a {ShellUtil.Quote(chosenPath)} {ShellUtil.Quote(installPath)}");
-            if (cpCode != 0)
-            {
-                // Restore the previous install and abort.
-                session.Run($"rm -rf {ShellUtil.Quote(installPath)}");
-                session.Run($"mv {ShellUtil.Quote(prevPath)} {ShellUtil.Quote(installPath)}");
-                throw new InvalidOperationException($"Snapshot copy failed: {cpErr}");
-            }
-            restored = true;
-
-            AnsiConsole.MarkupLine("[grey]Reloading systemd and starting service...[/]");
-            session.HelperOrThrow("svc", "start", serviceName);
+            healthy = new ServiceActions(session).Rollback(serviceName, chosen,
+                msg => AnsiConsole.MarkupLine($"[grey]{Markup.Escape(msg)}[/]"));
         }
         catch (Exception ex)
         {
@@ -161,27 +141,6 @@ public static class RollbackCommand
             });
             return 1;
         }
-
-        // Clean up the previous copy now that the new one is in place.
-        if (restored)
-            session.Run($"rm -rf {ShellUtil.Quote(prevPath)}");
-
-        // ── Verify service is back up (poll, like deploy does) ────────────────
-        bool healthy = false;
-        for (int attempt = 1; attempt <= 8; attempt++)
-        {
-            var (_, activeOut, _) = session.Run($"systemctl is-active {q}");
-            var status = activeOut.Trim();
-            if (status == "active") { healthy = true; break; }
-            if (status == "failed" || status == "inactive") break;
-            Thread.Sleep(1500);
-        }
-
-        AuditLog.Record(new AuditRecord
-        {
-            Action = "rollback", PackageName = serviceName, Host = target.Host,
-            Result = healthy ? "success" : "failed", Note = $"snapshot {chosen}"
-        });
 
         if (healthy)
         {

@@ -7,10 +7,13 @@ using Terminal.Gui.Input;
 using Terminal.Gui.ViewBase;
 using Terminal.Gui.Views;
 
+#pragma warning disable CS0618 // TextView: fine for a read-only pane; EditorView is a separate package
+
 namespace bangka.Tui;
 
 /// <summary>
-/// lazydocker-style dashboard for one Bangka host (phase 1: read-only).
+/// lazydocker-style dashboard for one Bangka host: browse services, logs and
+/// status, and start/stop/restart, roll back or uninstall with confirmation.
 /// Left: services, snapshots, host health. Right: logs / status / unit / env for
 /// the selected service. All SSH work runs off the UI thread; status is polled
 /// with one batched call every few seconds.
@@ -25,6 +28,8 @@ public sealed class BangkaTui : IDisposable
 
     private readonly SshSession _session;
     private readonly RemoteInspector _inspector;
+    private readonly ServiceActions _actions;
+    private volatile bool _busy;
     private readonly string _host;
     private readonly SemaphoreSlim _sshLock = new(1, 1);
 
@@ -50,6 +55,7 @@ public sealed class BangkaTui : IDisposable
         _session = session;
         _host = host;
         _inspector = new RemoteInspector(session);
+        _actions = new ServiceActions(session);
     }
 
     public int Run()
@@ -61,13 +67,13 @@ public sealed class BangkaTui : IDisposable
         var win = new Window { Title = $"bangka — {_host}   (q quit)" };
 
         var servicesFrame = new FrameView { Title = "Services", X = 0, Y = 0, Width = Dim.Percent(35), Height = Dim.Percent(55) };
-        _servicesView = new ListView { Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
+        _servicesView = new ListView { Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true, KeystrokeNavigator = null };
         _servicesView.SetSource(_serviceRows);
         _servicesView.ValueChanged += (_, _) => OnServiceSelected();
         servicesFrame.Add(_servicesView);
 
         var snapshotsFrame = new FrameView { Title = "Snapshots", X = 0, Y = Pos.Bottom(servicesFrame), Width = Dim.Percent(35), Height = Dim.Fill(5) };
-        _snapshotsView = new ListView { Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
+        _snapshotsView = new ListView { Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true, KeystrokeNavigator = null };
         _snapshotsView.SetSource(_snapshotRows);
         snapshotsFrame.Add(_snapshotsView);
 
@@ -79,14 +85,21 @@ public sealed class BangkaTui : IDisposable
         _detail = new TextView { Width = Dim.Fill(), Height = Dim.Fill(), ReadOnly = true, WordWrap = false };
         _detailFrame.Add(_detail);
 
+        // App-level bindings so keys work whichever pane has focus.
+        static Shortcut Sc(Key key, string title, Action action) => new(key, title, action) { BindKeyToApplication = true };
         var statusBar = new StatusBar([
-            new Shortcut(Key.D1, "Logs", () => SetPane(Pane.Logs)),
-            new Shortcut(Key.D2, "Status", () => SetPane(Pane.Status)),
-            new Shortcut(Key.D3, "Unit", () => SetPane(Pane.Unit)),
-            new Shortcut(Key.D4, "Env", () => SetPane(Pane.Env)),
-            new Shortcut(Key.F, "Follow", ToggleFollow),
-            new Shortcut(Key.R, "Refresh", () => { RefreshServices(); LoadDetail(); }),
-            new Shortcut(Key.Q, "Quit", () => app.RequestStop()),
+            Sc(Key.D1, "Logs", () => SetPane(Pane.Logs)),
+            Sc(Key.D2, "Status", () => SetPane(Pane.Status)),
+            Sc(Key.D3, "Unit", () => SetPane(Pane.Unit)),
+            Sc(Key.D4, "Env", () => SetPane(Pane.Env)),
+            Sc(Key.F, "Follow", ToggleFollow),
+            Sc(Key.R, "Restart", () => SimpleAction("restart", _actions.Restart)),
+            Sc(Key.S, "Stop", () => SimpleAction("stop", _actions.Stop)),
+            Sc(Key.A, "Start", () => SimpleAction("start", _actions.Start)),
+            Sc(Key.B, "Rollback", RollbackSelected),
+            Sc(Key.U, "Uninstall", UninstallSelected),
+            Sc(Key.F5, "Refresh", () => { RefreshServices(); LoadDetail(); }),
+            Sc(Key.Q, "Quit", () => app.RequestStop()),
         ]);
 
         win.Add(servicesFrame, snapshotsFrame, hostFrame, _detailFrame, statusBar);
@@ -180,6 +193,7 @@ public sealed class BangkaTui : IDisposable
 
     private void LoadDetail()
     {
+        if (_busy) return;
         StopFollow();
         var name = _selected;
         _detailFrame.Title = _pane switch
@@ -211,6 +225,85 @@ public sealed class BangkaTui : IDisposable
             if (_pane == Pane.Logs) _detail.MoveEnd();
         });
     }
+
+    // ── Actions ─────────────────────────────────────────────────────────────
+
+    private ServiceInfo? SelectedService => _services.FirstOrDefault(x => x.Name == _selected);
+
+    private bool Confirm(string title, string message, string yes) =>
+        MessageBox.Query(_app, title, message, "Cancel", yes) is 1;
+
+    private void SimpleAction(string verb, Action<string> action)
+    {
+        var svc = SelectedService;
+        if (svc == null || _busy) return;
+        if (verb != "start" && !Confirm($"{Cap(verb)} {svc.Name}?", $"{Cap(verb)} {svc.Name} on {_host}?", Cap(verb)))
+            return;
+        RunAction($"{verb} {svc.Name}", log => { action(svc.Name); log($"{Cap(verb)} done."); });
+    }
+
+    private void RollbackSelected()
+    {
+        var svc = SelectedService;
+        if (svc == null || _busy) return;
+        if (svc.Snapshots.Count == 0)
+        {
+            MessageBox.Query(_app, "Rollback", $"{svc.Name} has no snapshots yet.", "OK");
+            return;
+        }
+        // The highlighted snapshot, or the newest one.
+        var i = _snapshotsView.SelectedItem is int k && k >= 0 && k < svc.Snapshots.Count ? k : 0;
+        var snap = svc.Snapshots[i];
+        if (!Confirm("Rollback", $"Replace {svc.Name} with snapshot {snap} and restart it?", "Rollback")) return;
+
+        RunAction($"rollback {svc.Name} → {snap}", log =>
+        {
+            var healthy = _actions.Rollback(svc.Name, snap, log);
+            log(healthy ? "✓ Rolled back; service is active." : "✗ Service did not become active — check Logs (1).");
+        });
+    }
+
+    private void UninstallSelected()
+    {
+        var svc = SelectedService;
+        if (svc == null || _busy) return;
+        var choice = MessageBox.Query(_app, "Uninstall",
+            $"Uninstall {svc.Name} from {_host}?\nThis removes the unit, install directory and snapshots.",
+            "Cancel", "Uninstall, keep data", "Uninstall + delete data");
+        if (choice is not (1 or 2)) return;
+        var keepData = choice is 1;
+        RunAction($"uninstall {svc.Name}", log =>
+        {
+            _actions.Uninstall(svc.Name, keepData, keepSnapshots: false, log);
+            log("✓ Uninstalled.");
+        });
+    }
+
+    /// <summary>Runs a mutating action off the UI thread, streaming progress into the
+    /// detail pane, then refreshes. Only one action runs at a time.</summary>
+    private void RunAction(string title, Action<Action<string>> work)
+    {
+        _busy = true;
+        StopFollow();
+        _detailFrame.Title = $"Running: {title}";
+        _detail.Text = "";
+        void Log(string msg) { if (!_closing) _app.Invoke(() => { _detail.Text += msg + "\n"; _detail.MoveEnd(); }); }
+
+        Task.Run(async () =>
+        {
+            await _sshLock.WaitAsync();
+            try { work(Log); }
+            catch (Exception ex) { Log($"✗ Failed: {ex.Message}"); }
+            finally
+            {
+                _sshLock.Release();
+                _busy = false;
+                if (!_closing) _app.Invoke(() => { _detailFrame.Title = $"Done: {title}"; RefreshServices(); });
+            }
+        });
+    }
+
+    private static string Cap(string s) => char.ToUpperInvariant(s[0]) + s[1..];
 
     // ── Live log following ──────────────────────────────────────────────────
 
