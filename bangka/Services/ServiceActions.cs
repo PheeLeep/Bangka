@@ -14,6 +14,21 @@ public sealed class ServiceActions(SshSession session)
     private static readonly string Base = Constants.ServicesBase;
 
     public static string InstallPath(string name) => $"{Base}/{name}";
+
+    /// <summary>Copy of the service's systemd unit kept inside the install dir, so
+    /// every snapshot carries the unit that matches its files (entry DLL, port…).</summary>
+    public const string UnitCopyName = ".bangka-unit.service";
+
+    /// <summary>Reinstalls the unit saved in the (just-restored) install dir via the
+    /// helper. Returns null on success or when the snapshot predates unit copies.</summary>
+    public static string? RestoreUnit(SshSession session, string name)
+    {
+        var (code, unit, _) = session.Run($"cat {ShellUtil.Quote($"{InstallPath(name)}/{UnitCopyName}")} 2>/dev/null");
+        if (code != 0 || string.IsNullOrWhiteSpace(unit)) return null; // older snapshot: keep current unit
+        session.Stage(unit + "\n", $"{name}.service");
+        var (rc, _, err) = session.Helper("unit-install", name);
+        return rc == 0 ? null : $"unit restore failed: {err}";
+    }
     public static string RollbackDir(string name) => $"{Base}/.rollback/{name}";
 
     public void Start(string name) => Svc("start", name);
@@ -73,6 +88,9 @@ public sealed class ServiceActions(SshSession session)
             throw new InvalidOperationException($"Snapshot copy failed: {cpErr}");
         }
         session.Run($"rm -rf {prev}");
+
+        progress?.Invoke("Restoring the snapshot's systemd unit…");
+        if (RestoreUnit(session, name) is { } unitErr) progress?.Invoke(unitErr);
 
         progress?.Invoke("Starting service…");
         session.Helper("svc", "start", name);
