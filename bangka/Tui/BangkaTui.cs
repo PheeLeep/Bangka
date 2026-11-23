@@ -50,10 +50,13 @@ public sealed class BangkaTui : IDisposable
     private int _logLineCount;
     private volatile bool _closing;
 
-    public BangkaTui(SshSession session, string host)
+    private readonly RemoteTarget _target;
+
+    public BangkaTui(SshSession session, RemoteTarget target)
     {
         _session = session;
-        _host = host;
+        _target = target;
+        _host = target.Host;
         _inspector = new RemoteInspector(session);
         _actions = new ServiceActions(session);
     }
@@ -98,6 +101,7 @@ public sealed class BangkaTui : IDisposable
             Sc(Key.A, "Start", () => SimpleAction("start", _actions.Start)),
             Sc(Key.B, "Rollback", RollbackSelected),
             Sc(Key.U, "Uninstall", UninstallSelected),
+            Sc(Key.D, "Deploy", DeployPackage),
             Sc(Key.F5, "Refresh", () => { RefreshServices(); LoadDetail(); }),
             Sc(Key.Q, "Quit", () => app.RequestStop()),
         ]);
@@ -111,7 +115,7 @@ public sealed class BangkaTui : IDisposable
         app.AddTimeout(PollInterval, () =>
         {
             if (_closing) return false;
-            RefreshServices();
+            if (!_busy) RefreshServices(); // don't queue polls behind a long action
             return true;
         });
 
@@ -302,6 +306,62 @@ public sealed class BangkaTui : IDisposable
             }
         });
     }
+
+    private void DeployPackage()
+    {
+        if (_busy) return;
+        var cwd = Directory.GetCurrentDirectory();
+        var newest = Directory.EnumerateFiles(cwd, "*.bangka")
+            .OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
+        var envDefault = File.Exists(Path.Combine(cwd, ".env")) ? Path.Combine(cwd, ".env") : "";
+
+        var dlg = new Dialog { Title = $"Deploy to {_host}", Width = Dim.Percent(70) };
+        var pkgLabel = new Label { Text = "Package (.bangka):", X = 1, Y = 1 };
+        var pkgField = new TextField { Text = newest ?? "", X = 1, Y = 2, Width = Dim.Fill(1) };
+        var envLabel = new Label { Text = "Env file (optional, shipped out-of-band):", X = 1, Y = 4 };
+        var envField = new TextField { Text = envDefault, X = 1, Y = 5, Width = Dim.Fill(1) };
+        var note = new Label { Text = "A matching .sig next to the package is used if present.", X = 1, Y = 7 };
+        dlg.Add(pkgLabel, pkgField, envLabel, envField, note);
+        dlg.AddButton(new Button { Text = "Cancel" });
+        dlg.AddButton(new Button { Text = "Deploy", IsDefault = true });
+        _app.Run(dlg);
+        var ok = dlg.Result == 1;
+        var pkg = ExpandHome(pkgField.Text.Trim());
+        var env = ExpandHome(envField.Text.Trim());
+        dlg.Dispose();
+        if (!ok) return;
+
+        if (!File.Exists(pkg))
+        {
+            MessageBox.ErrorQuery(_app, "Deploy", $"Package not found:\n{pkg}", "OK");
+            return;
+        }
+        if (env.Length > 0 && !File.Exists(env))
+        {
+            MessageBox.ErrorQuery(_app, "Deploy", $"Env file not found:\n{env}", "OK");
+            return;
+        }
+
+        var opts = new Commands.Arguments.DeployArgs
+        {
+            PackagePath = Path.GetFullPath(pkg),
+            Host = _target.Host,
+            SshPort = _target.Port,
+            SshUser = _target.User,
+            KeyPath = _target.KeyPath,
+        };
+        RunAction($"deploy {Path.GetFileName(pkg)}", log =>
+        {
+            var reporter = new TuiDeployReporter(_app, log);
+            var rc = new DeployService(reporter)
+                .DeployAsync(opts, profile: null, env.Length > 0 ? Path.GetFullPath(env) : null, existing: _session)
+                .GetAwaiter().GetResult();
+            log(rc == 0 ? "\n✓ Deploy finished." : "\n✗ Deploy failed (see above).");
+        });
+    }
+
+    private static string ExpandHome(string p) =>
+        p.StartsWith("~/") ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), p[2..]) : p;
 
     private static string Cap(string s) => char.ToUpperInvariant(s[0]) + s[1..];
 

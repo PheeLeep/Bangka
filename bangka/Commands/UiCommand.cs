@@ -18,7 +18,7 @@ public static class UiCommand
         // auth errors are shown plainly before the full-screen UI takes over.
         AnsiConsole.MarkupLine($"[grey]Connecting to {Markup.Escape(target.User)}@{Markup.Escape(target.Host)}…[/]");
         using var session = target.Connect();
-        using var tui = new BangkaTui(session, target.Host);
+        using var tui = new BangkaTui(session, target);
         return tui.Run();
     }
 }
