@@ -82,7 +82,7 @@ public class DeploymentProfile
 
     public static string ProfilesDir =>
         Path.Combine(
-            System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile),
+            System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile, System.Environment.SpecialFolderOption.DoNotVerify),
             ".bangka", "profiles");
 
     public static string ProfilePath(string name) =>

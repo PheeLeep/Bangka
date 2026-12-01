@@ -129,7 +129,7 @@ public sealed class BangkaFile
     public string Resolve(string p)
     {
         if (p.StartsWith("~/"))
-            return Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), p[2..]);
+            return Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile, System.Environment.SpecialFolderOption.DoNotVerify), p[2..]);
         return Path.GetFullPath(Path.Combine(Root, p));
     }
 

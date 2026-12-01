@@ -7,7 +7,7 @@ public static class AuditLog
 {
     private static readonly string LogPath =
         Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile, Environment.SpecialFolderOption.DoNotVerify),
             ".bangka", "deploy.log");
 
     public static void Record(AuditRecord record)

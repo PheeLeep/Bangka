@@ -23,31 +23,31 @@ public static class TrustCommand
         ArgInvoke? statusInvoke = null, initInvoke = null, rotateInvoke = null, revokeInvoke = null;
 
         statusInvoke = trustInvoke.AddArgumentAction(["status"],
-            () => Environment.Exit(ShowStatus(statusInvoke!)),
+            () => Environment.Exit(Program.Guard(() => ShowStatus(statusInvoke!))),
             "Show whether trust enforcement is active on the server");
         Arguments.LoadConnectionArgs(statusInvoke);
         statusInvoke.ArgumentZeroAction = ArgSharpClass.ArgZeroAction.TreatAsSuccess;
 
         initInvoke = trustInvoke.AddArgumentAction(["init"],
-            () => Environment.Exit(InitTrust(initInvoke!, force: false)),
+            () => Environment.Exit(Program.Guard(() => InitTrust(initInvoke!, force: false))),
             "Generate a local signing key (if needed) and enable enforcement on the server");
         Arguments.LoadConnectionArgs(initInvoke);
         initInvoke.ArgumentZeroAction = ArgSharpClass.ArgZeroAction.TreatAsSuccess;
 
         rotateInvoke = trustInvoke.AddArgumentAction(["rotate"],
-            () => Environment.Exit(InitTrust(rotateInvoke!, force: true)),
+            () => Environment.Exit(Program.Guard(() => InitTrust(rotateInvoke!, force: true))),
             "Rotate the local signing key and re-push the public key (invalidates old signatures)");
         Arguments.LoadConnectionArgs(rotateInvoke);
         rotateInvoke.ArgumentZeroAction = ArgSharpClass.ArgZeroAction.TreatAsSuccess;
 
         revokeInvoke = trustInvoke.AddArgumentAction(["revoke"],
-            () => Environment.Exit(RevokeTrust(revokeInvoke!)),
+            () => Environment.Exit(Program.Guard(() => RevokeTrust(revokeInvoke!))),
             "Disable enforcement on the server (accept unsigned packages again)");
         Arguments.LoadConnectionArgs(revokeInvoke);
         revokeInvoke.ArgumentZeroAction = ArgSharpClass.ArgZeroAction.TreatAsSuccess;
 
         trustInvoke.AddArgumentAction(["show"],
-            () => Environment.Exit(ShowLocalKey()),
+            () => Environment.Exit(Program.Guard(() => ShowLocalKey())),
             "Print the local public key and fingerprint used for signing")
             .ArgumentZeroAction = ArgSharpClass.ArgZeroAction.TreatAsSuccess;
     }

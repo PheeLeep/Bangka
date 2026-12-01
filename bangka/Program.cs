@@ -136,7 +136,7 @@ public class Program
     }
 
     /// <summary>Runs a command body, converting exceptions into a clean error + exit code.</summary>
-    static int Guard(Func<int> body)
+    internal static int Guard(Func<int> body)
     {
         try { return body(); }
         catch (Exception ex)

@@ -361,7 +361,7 @@ public sealed class BangkaTui : IDisposable
     }
 
     private static string ExpandHome(string p) =>
-        p.StartsWith("~/") ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), p[2..]) : p;
+        p.StartsWith("~/") ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile, Environment.SpecialFolderOption.DoNotVerify), p[2..]) : p;
 
     private static string Cap(string s) => char.ToUpperInvariant(s[0]) + s[1..];
 

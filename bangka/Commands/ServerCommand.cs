@@ -25,17 +25,17 @@ public static class ServerCommand
         ArgInvoke? initInvoke = null, statusInvoke = null, removeInvoke = null;
 
         initInvoke = serverInvoke.AddArgumentAction(["init"],
-            () => Environment.Exit(Init(initInvoke!)),
+            () => Environment.Exit(Program.Guard(() => Init(initInvoke!))),
             "Install bangka-helper and grant your SSH user sudo for it only");
         LoadAdminArgs(initInvoke);
 
         statusInvoke = serverInvoke.AddArgumentAction(["status"],
-            () => Environment.Exit(ShowStatus(statusInvoke!)),
+            () => Environment.Exit(Program.Guard(() => ShowStatus(statusInvoke!))),
             "Show helper / sudoers / /srv/bangka state on the server");
         LoadAdminArgs(statusInvoke);
 
         removeInvoke = serverInvoke.AddArgumentAction(["remove"],
-            () => Environment.Exit(Remove(removeInvoke!)),
+            () => Environment.Exit(Program.Guard(() => Remove(removeInvoke!))),
             "Remove bangka-helper and its sudoers rule (deployed services are kept)");
         LoadAdminArgs(removeInvoke);
     }

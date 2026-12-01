@@ -11,7 +11,7 @@ public class KnownHostsStore
     public KnownHostsStore()
     {
         var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile, Environment.SpecialFolderOption.DoNotVerify),
             ".bangka");
         Directory.CreateDirectory(dir);
         _storePath = Path.Combine(dir, "known_hosts.json");

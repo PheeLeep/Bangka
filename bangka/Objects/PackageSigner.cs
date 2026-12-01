@@ -9,7 +9,7 @@ namespace bangka.Objects;
 public static class PackageSigner
 {
     private static readonly string KeyDir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".bangka");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile, Environment.SpecialFolderOption.DoNotVerify), ".bangka");
 
     public static string PrivateKeyPath => Path.Combine(KeyDir, "signing.key");
     public static string PublicKeyPath => Path.Combine(KeyDir, "signing.pub");
