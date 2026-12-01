@@ -663,24 +663,11 @@ public sealed class DeployService(IDeployReporter reporter)
             session.Helper("svc", "enable", meta.Name);
             session.HelperOrThrow("svc", "start", meta.Name);
 
-            bool healthy = false;
-            const int maxAttempts = 8;
-            Thread.Sleep(4000); // initial grace period for process to spawn
-            for (int attempt = 1; attempt <= maxAttempts; attempt++)
-            {
-                var (_, activeOut, _) = session.Run($"systemctl is-active {meta.Name}");
-                var status = activeOut.Trim();
-                WriteWithIcon(tabCount, attempt > 1 ? IconType.Warning : IconType.Info, $"Attempt {attempt}/{maxAttempts} — status: {status}");
-                if (status == "active")
-                {
-                    healthy = true;
-                    break;
-                }
-                if (status == "failed" || status == "inactive")
-                    break; // definitive failure states — no point waiting
-                // activating = still starting, keep polling
-                Thread.Sleep(3000);
-            }
+            var health = ServiceActions.WaitHealthy(session, meta.Name,
+                msg => WriteWithIcon(tabCount, IconType.Info, Markup.Escape(msg)));
+            bool healthy = health.Healthy;
+            if (!healthy)
+                WriteWithIcon(tabCount, IconType.Error, Markup.Escape(health.Reason));
 
             if (!healthy)
             {
@@ -721,9 +708,9 @@ public sealed class DeployService(IDeployReporter reporter)
                     KeyPath = opts.KeyPath,
                     Signed = File.Exists(opts.PackagePath + ".sig"),
                     Result = "failed",
-                    Note = "Service did not reach active state"
+                    Note = health.Reason
                 });
-                Fail("Service did not reach 'active' state. Rollback complete.");
+                Fail($"Service is not healthy ({health.Reason}). Rollback complete.");
                 return 1;
             }
 
@@ -776,7 +763,11 @@ public sealed class DeployService(IDeployReporter reporter)
             else if (ServiceActions.RestoreUnit(session, serviceName) is { } unitErr)
                 WriteWithIcon(0, IconType.Warning, Markup.Escape(unitErr));
             session.Helper("svc", "start", serviceName);
-            WriteWithIcon(0, IconType.Info, $"Restored snapshot: {latestSnap}");
+            WriteWithIcon(0, IconType.Info, $"Restored snapshot: {latestSnap} — checking it comes back up...");
+            var back = ServiceActions.WaitHealthy(session, serviceName);
+            WriteWithIcon(0, back.Healthy ? IconType.Success : IconType.Error,
+                back.Healthy ? "Previous version is serving again."
+                             : $"Previous version is NOT healthy either: {Markup.Escape(back.Reason)}");
         }
         else
         {

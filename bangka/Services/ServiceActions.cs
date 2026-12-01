@@ -94,8 +94,10 @@ public sealed class ServiceActions(SshSession session)
 
         progress?.Invoke("Starting service…");
         session.Helper("svc", "start", name);
-        progress?.Invoke("Waiting for service to become active…");
-        var healthy = WaitActive(name);
+        progress?.Invoke("Waiting for the service to answer and stay up…");
+        var health = WaitHealthy(session, name, progress);
+        var healthy = health.Healthy;
+        if (!healthy) progress?.Invoke($"Unhealthy: {health.Reason}");
 
         AuditLog.Record(new AuditRecord
         {
@@ -150,17 +152,59 @@ public sealed class ServiceActions(SshSession session)
         AuditLog.Record(new AuditRecord { Action = "uninstall", PackageName = name, Host = session.Host, Result = "success" });
     }
 
-    /// <summary>Polls `systemctl is-active` until active or a terminal state.</summary>
-    public bool WaitActive(string name, int attempts = 8, int delayMs = 1500)
+    public sealed record HealthResult(bool Healthy, string Reason);
+
+    /// <summary>
+    /// Waits until the service is genuinely up: systemd reports active/running, the
+    /// app accepts connections on its ASPNETCORE_URLS port (HTTP via curl when the
+    /// server has it, else a TCP connect), and it then stays up for a short stability
+    /// window with no automatic restarts. `is-active` alone is not enough: a
+    /// crash-looping service with Restart=on-failure is briefly "active" between crashes.
+    /// </summary>
+    public static HealthResult WaitHealthy(SshSession session, string name, Action<string>? progress = null,
+                                           int timeoutSec = 60, int stableSec = 6)
     {
-        for (int i = 0; i < attempts; i++)
+        ShellUtil.ValidateServiceName(name);
+        var script =
+            $"s=$(systemctl show {name} -p ActiveState -p SubState -p NRestarts -p Environment --no-pager); echo \"$s\"; " +
+            "p=$(echo \"$s\" | grep -o 'ASPNETCORE_URLS=[^ ]*' | grep -o '[0-9]*$' | head -n1); " +
+            "if [ -z \"$p\" ]; then echo Probe=none; " +
+            "elif command -v curl >/dev/null 2>&1; then echo \"Probe=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:$p/)\"; " +
+            "elif (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then echo Probe=tcp; else echo Probe=000; fi";
+        var cmd = "bash -c " + ShellUtil.Quote(script);
+
+        var deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
+        int? baseRestarts = null;
+        DateTime? upSince = null;
+        string last = "";
+        while (DateTime.UtcNow < deadline)
         {
-            var (_, s, _) = session.Run($"systemctl is-active {ShellUtil.Quote(name)}");
-            s = s.Trim();
-            if (s == "active") return true;
-            if (s is "failed" or "inactive") return false;
-            Thread.Sleep(delayMs);
+            var (_, outp, _) = session.Run(cmd);
+            var kv = outp.Split('\n').Select(l => l.Split('=', 2)).Where(x => x.Length == 2)
+                         .GroupBy(x => x[0]).ToDictionary(g => g.Key, g => g.First()[1].Trim());
+            var active = kv.GetValueOrDefault("ActiveState", "");
+            var sub = kv.GetValueOrDefault("SubState", "");
+            var restarts = int.TryParse(kv.GetValueOrDefault("NRestarts"), out var r) ? r : 0;
+            var probe = kv.GetValueOrDefault("Probe", "000");
+            baseRestarts ??= restarts;
+
+            if (active == "failed" || sub == "auto-restart" || restarts > baseRestarts)
+                return new(false, $"service crashed (state {active}/{sub}, restarts {restarts})");
+
+            var reachable = probe == "none" || probe == "tcp" || (probe != "000" && probe.Length == 3);
+            var state = $"{active}/{sub}, {(probe == "none" ? "no port" : reachable ? $"port answers ({probe})" : "port not answering yet")}";
+            if (state != last) { progress?.Invoke(state); last = state; }
+
+            if (active == "active" && sub == "running" && reachable)
+            {
+                upSince ??= DateTime.UtcNow;
+                if (DateTime.UtcNow - upSince >= TimeSpan.FromSeconds(stableSec))
+                    return new(true, "up and stable");
+            }
+            else upSince = null;
+
+            Thread.Sleep(1500);
         }
-        return false;
+        return new(false, $"not healthy within {timeoutSec}s (last: {last})");
     }
 }
